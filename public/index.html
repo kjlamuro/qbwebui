@@ -15,7 +15,7 @@
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%232F67BA'/><stop offset='1' stop-color='%234E8FE0'/></linearGradient></defs><rect width='32' height='32' rx='7.25' fill='url(%23g)'/><g stroke='%23fff' stroke-linecap='round' stroke-linejoin='round' fill='none'><path d='M16 4.75v7.75M12 9.5l4 3.375 4-3.375' stroke-width='2.13'/><circle cx='12' cy='22.75' r='2.13' stroke-width='1.5'/><path d='M14.13 22.75v4.25' stroke-width='1.5'/><path d='M17.63 17.13v5.62' stroke-width='1.5'/><circle cx='19.75' cy='22.75' r='2.13' stroke-width='1.5'/></g></svg>" />
 <!-- ?v= 是资源版本号：改 styles.css / app.js 必须同步改这里，iOS PWA 的 Service Worker
      更新不可靠，靠 URL 变化强制绕过旧缓存。sw.js 的 SHELL 列表也要同步。 -->
-<link rel="stylesheet" href="styles.css?v=20261026prev" />
+<link rel="stylesheet" href="styles.css?v=20261107flow6" />
 <link rel="manifest" href="manifest.webmanifest" />
 <!-- ?v= 同样用于破缓存：Safari 按 URL 缓存 apple-touch-icon，改图标不换 URL 会一直读到旧图 -->
 <link rel="apple-touch-icon" href="icon-180.png?v=20261025ico" />
@@ -155,6 +155,8 @@
   <symbol id="i-more" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="18" cy="12" r="1.3" fill="currentColor"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13.8a4 4 0 0 0 5.7 0l2.6-2.6a4 4 0 1 0-5.7-5.7L11.4 6.7"/><path d="M14 10.2a4 4 0 0 0-5.7 0l-2.6 2.6a4 4 0 1 0 5.7 5.7l1.2-1.2"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M13.5 3.5H7A2.5 2.5 0 0 0 4.5 6v12A2.5 2.5 0 0 0 7 20.5h10a2.5 2.5 0 0 0 2.5-2.5V9.5z"/><path d="M13.5 3.5v6h6"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 10a6 6 0 0 1 12 0c0 3.4.9 5 1.8 6H4.2C5.1 15 6 13.4 6 10z"/><path d="M9.5 19.2a2.6 2.6 0 0 0 5 0"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M21 3.5 10.5 14M21 3.5l-6.2 17.2-4.3-6.7-6.7-4.3z"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.5 21 20H3z"/><path d="M12 10v4.2M12 17.2h.01"/></symbol>
   <symbol id="i-speed" viewBox="0 0 24 24"><path d="M4 18a9 9 0 1 1 16 0"/><path d="m12 14 4.5-4.5"/><circle cx="12" cy="15" r="1.6"/></symbol>
   <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
@@ -192,43 +194,64 @@
       </button>
     </div>
 
-    <nav class="side-nav" id="filterNav">
-      <a class="nav-item" data-filter="all"><i class="dot dot-all"></i><span data-i18n="全部">全部</span><b data-count="all">0</b></a>
-      <a class="nav-item" data-filter="downloading"><i class="dot dot-dl"></i><span data-i18n="下载中">下载中</span><b data-count="downloading">0</b></a>
-      <a class="nav-item" data-filter="seeding"><i class="dot dot-seed"></i><span data-i18n="做种中">做种中</span><b data-count="seeding">0</b></a>
-      <a class="nav-item" data-filter="completed"><i class="dot dot-done"></i><span data-i18n="已完成">已完成</span><b data-count="completed">0</b></a>
-      <a class="nav-item" data-filter="paused"><i class="dot dot-pause"></i><span data-i18n="已暂停">已暂停</span><b data-count="paused">0</b></a>
-      <a class="nav-item" data-filter="error"><i class="dot dot-err"></i><span data-i18n="错误">错误</span><b data-count="error">0</b></a>
-    </nav>
+    <!-- 中间这块自己滚（分类 / 标签再多也不会把速度卡片和剩余空间挤出屏幕） -->
+    <div class="side-body">
+      <nav class="side-nav" id="filterNav">
+        <a class="nav-item" data-filter="all"><i class="dot dot-all"></i><span data-i18n="全部">全部</span><b data-count="all">0</b></a>
+        <a class="nav-item" data-filter="downloading"><i class="dot dot-dl"></i><span data-i18n="下载中">下载中</span><b data-count="downloading">0</b></a>
+        <a class="nav-item" data-filter="seeding"><i class="dot dot-seed"></i><span data-i18n="做种中">做种中</span><b data-count="seeding">0</b></a>
+        <a class="nav-item" data-filter="completed"><i class="dot dot-done"></i><span data-i18n="已完成">已完成</span><b data-count="completed">0</b></a>
+        <a class="nav-item" data-filter="paused"><i class="dot dot-pause"></i><span data-i18n="已暂停">已暂停</span><b data-count="paused">0</b></a>
+        <a class="nav-item" data-filter="error"><i class="dot dot-err"></i><span data-i18n="错误">错误</span><b data-count="error">0</b></a>
+      </nav>
 
-    <div class="side-section">
-      <div class="side-title"><span data-i18n="html.side.categories">分类</span> <button class="mini-btn" id="newCatBtn" title="新建分类" data-i18n-title="html.side.newCategory"><svg><use href="#i-plus"/></svg></button></div>
-      <div class="side-list" id="catList"></div>
-    </div>
+      <div class="side-section">
+        <div class="side-title"><span data-i18n="html.side.categories">分类</span> <button class="mini-btn" id="newCatBtn" title="新建分类" data-i18n-title="html.side.newCategory"><svg><use href="#i-plus"/></svg></button></div>
+        <div class="side-list" id="catList"></div>
+      </div>
 
-    <div class="side-section">
-      <div class="side-title" data-i18n="标签">标签</div>
-      <div class="tag-cloud" id="tagList"></div>
+      <div class="side-section">
+        <div class="side-title" data-i18n="标签">标签</div>
+        <div class="tag-cloud" id="tagList"></div>
+      </div>
     </div>
 
     <div class="side-foot">
-      <div class="speed-block">
-        <div class="sp sp-dl">
-          <span class="sp-ico"><svg><use href="#i-download"/></svg></span>
-          <div><b id="sideDl">0 B/s</b><small data-i18n="下载">下载</small></div>
+      <!-- 一张卡：区间按钮 → 该区间的量（+ 累计做对照）→ 曲线。三者同一口径，别拆成两张卡 -->
+      <div class="flow-card">
+        <div class="spark-range" role="group" aria-label="统计区间" data-i18n-aria="统计区间">
+          <button type="button" data-spark-win="300" data-i18n-text="5 分钟">5 分钟</button>
+          <button type="button" data-spark-win="1800" data-i18n-text="30 分钟">30 分钟</button>
+          <button type="button" data-spark-win="3600" data-i18n-text="1 小时">1 小时</button>
+          <button type="button" data-spark-win="86400" data-i18n-text="24 小时">24 小时</button>
         </div>
-        <div class="sp sp-up">
-          <span class="sp-ico"><svg><use href="#i-upload"/></svg></span>
-          <div><b id="sideUp">0 B/s</b><small data-i18n="上传">上传</small></div>
+
+        <!-- 区间名一行、上下行量一行：三列表格在 180px 的侧边栏里会把
+             「近 24 小时」和两个数字挤到一起，还要多一行表头。 -->
+        <div class="flow-sum">
+          <span class="flow-lab" id="cumRangeLab">近 5 分钟</span>
+          <span class="flow-vals">
+            <span class="flow-val flow-dl"><i>↓</i><b id="sideRangeDl">—</b></span>
+            <span class="flow-val flow-up"><i>↑</i><b id="sideRangeUp">—</b></span>
+          </span>
         </div>
-      </div>
-      <div class="side-spark">
-        <div class="spark-head"><span id="sideSparkRange">近 5 分钟</span><b id="sideSparkPeak">—</b></div>
+
         <div class="spark" id="sideSpark"></div>
+        <div class="spark-vol">
+          <b id="sideSparkPeak" class="spark-peak">—</b>
+        </div>
       </div>
       <div class="side-meter">
         <div class="meter-row"><span data-i18n-text="剩余空间"><svg><use href="#i-hdd"/></svg> 剩余空间</span><b id="sideFree">—</b></div>
         <div class="meter-bar"><i id="sideFreeBar" style="width:0%"></i></div>
+        <!-- 累计流量跟上面的区间无关，单独放最下面，跟剩余空间一个口径（都是全局状态） -->
+        <div class="meter-row meter-total">
+          <span data-i18n-text="流量"><svg><use href="#i-activity"/></svg> 流量</span>
+          <span class="tot-vals">
+            <i class="tot-dl">↓</i><b id="sideTotalDl">—</b>
+            <i class="tot-up">↑</i><b id="sideTotalUp">—</b>
+          </span>
+        </div>
       </div>
     </div>
   </aside>
@@ -563,6 +586,17 @@
       </div>
 
       <div class="card-block">
+        <div class="block-title" data-i18n-text="html.set.push"><svg><use href="#i-bell"/></svg>下载完成通知</div>
+        <p class="hint push-state" id="pushState">—</p>
+        <div class="row-actions row-actions--fill">
+          <button class="btn btn-soft btn-sm" id="pushEnable" data-i18n-text="html.set.pushOn"><svg><use href="#i-bell"/></svg>启用通知</button>
+          <button class="btn btn-ghost btn-sm" id="pushTest" data-i18n-text="html.set.pushTest"><svg><use href="#i-send"/></svg>发送测试通知</button>
+          <button class="btn btn-ghost btn-sm" id="pushOff" hidden data-i18n-text="html.set.pushOff"><svg><use href="#i-x"/></svg>关闭通知</button>
+        </div>
+        <p class="hint" data-i18n-html="html.set.pushHint">有些种子要下几个小时。下完时由浏览器推送服务发一条系统通知，页面关着也能收到。判定依据是进度从「未完成」越过 100% 的那一刻，重启服务不会把历史记录重新播报一遍；同时完成多个只发一条汇总。订阅地址与 VAPID 密钥保存在本机 <code>data/push.json</code>，服务端只给浏览器厂商的推送服务投递，消息内容不经过第三方。浏览器要求安全上下文：手机用 <code>http://局域网IP</code> 访问时无法启用，需 <code>https</code>（反向代理亦可）；<code>127.0.0.1</code> / <code>localhost</code> 不受限制。iOS 需先「添加到主屏幕」，从主屏图标打开后才会出现启用按钮。</p>
+      </div>
+
+      <div class="card-block">
         <div class="block-title" data-i18n-text="html.set.cache"><svg><use href="#i-hdd"/></svg>封面缓存</div>
         <p class="hint" id="setCacheInfo">—</p>
         <div class="row-actions row-actions--fill">
@@ -687,6 +721,6 @@
 
 <div class="toasts" id="toasts"></div>
 
-<script type="module" src="app.js?v=20261026prev"></script>
+<script type="module" src="app.js?v=20261107flow6"></script>
 </body>
 </html>

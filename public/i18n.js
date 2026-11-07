@@ -53,6 +53,7 @@ const EN = {
   '下载速度': 'Down speed',
   '上传速度': 'Up speed',
   '剩余空间': 'Free space',
+  '流量': 'Traffic',
   '连接': 'Peers',
   '连接中…': 'Connecting…',
   '已连接': 'Connected',
@@ -66,6 +67,19 @@ const EN = {
   '近 5 分钟': 'Last 5 min',
   '近 {n} 秒': 'Last {n}s',
   '近 {n} 分钟': 'Last {n} min',
+  '近 {n} 小时': 'Last {n} h',
+  /* 不带「近」的纯时长，用在 tooltip 里 */
+  '{n} 秒': '{n}s',
+  '{n} 分钟': '{n} min',
+  '{n} 小时': '{n} h',
+  '实际已统计 {v}': 'Collected over {v}',
+  '5 分钟': '5 min',
+  '30 分钟': '30 min',
+  '1 小时': '1 h',
+  '24 小时': '24 h',
+  '统计区间': 'Time range',
+  '下载量': 'Downloaded',
+  '上传量': 'Uploaded',
   '分享率': 'Ratio',
   '剩余': 'ETA',
   '不限': 'Unlimited',
@@ -112,6 +126,7 @@ const EN = {
   '无流量': 'No traffic',
   '已断连': 'Disconnected',
   '峰值 ↓ {v}': 'Peak ↓ {v}',
+  '峰值 ↑ {v}': 'Peak ↑ {v}',
 
   /* ── 批量 / 确认 / 提示 ── */
   '已暂停 {n} 项': (v) => `Paused ${v.n} ${p(v.n, 'torrent', 'torrents')}`,
@@ -421,6 +436,8 @@ const EN = {
   '累计流量': 'Total traffic',
   '累计下载': 'Total downloaded',
   '累计上传': 'Total uploaded',
+  '累计': 'Total',
+  '本次运行 ↓ {dl} · ↑ {up}': 'This session ↓ {dl} · ↑ {up}',
   '全局分享率': 'Global ratio',
   '连接状态': 'Connection',
   'DHT 节点': 'DHT nodes',
@@ -546,6 +563,36 @@ const EN = {
   'html.set.titleOff': 'File name only',
   'html.set.titleMedia': 'Media name first · file name as subtitle',
   'html.set.titleOriginal': 'File name first · media name as subtitle',
+
+  /* ── 下载完成通知（Web Push） ── */
+  'html.set.push': 'Download notifications',
+  'html.set.pushOn': 'Enable notifications',
+  'html.set.pushTest': 'Send test notification',
+  'html.set.pushOff': 'Turn off',
+  'html.set.pushHint':
+    'Some torrents take hours. When one finishes, the browser push service delivers a system notification — the page does not need to be open. Completion is detected when progress crosses 100%; restarting the server will not replay history, and several finishing at once produce a single summary. The subscription and VAPID keys live in <code>data/push.json</code> on this machine; the server only posts to your browser vendor’s push service, message contents never pass through a third party. Browsers require a secure context: over plain <code>http://LAN-IP</code> this cannot be enabled (use <code>https</code>, e.g. behind a reverse proxy); <code>127.0.0.1</code> / <code>localhost</code> are exempt. On iOS, add the page to the Home Screen first — the button only appears when launched from that icon.',
+  '当前是 http 访问（{host}），浏览器只在安全上下文里提供推送；请用 https 反代，或改用 127.0.0.1 打开':
+    'Served over plain http ({host}); browsers only expose push in a secure context. Use https (a reverse proxy will do) or open 127.0.0.1',
+  '这个浏览器不支持 Web Push': 'This browser does not support Web Push',
+  'iOS 需先「添加到主屏幕」，从主屏图标打开后才允许推送': 'On iOS, add this page to the Home Screen first — push is only allowed when launched from that icon',
+  '通知权限已被系统拒绝，请到浏览器的站点设置里重新允许':
+    'Notification permission is blocked — re-allow it in your browser’s site settings',
+  '未订阅 · 下完种子时给所有已订阅设备发一条系统通知':
+    'Not subscribed · you get a system notification when a torrent finishes',
+  '已启用 · 本机已订阅': 'Enabled · this device is subscribed',
+  '已启用 · 本机已订阅 · 服务端记录 {n} 台设备': 'Enabled · this device is subscribed · {n} devices on the server',
+  '本机已订阅，但服务端没有这条记录（换过实例或重置过密钥），请点「关闭通知」再重新启用':
+    'This device is subscribed but the server has no record of it (different instance, or keys were reset) — click “Turn off” and enable again',
+  '上次通知 {t}': 'last {t}',
+  '没有拿到通知权限，通知不会出现': 'Permission not granted — no notification will appear',
+  'Service Worker 未就绪，刷新页面后再试': 'Service worker not ready — reload the page and try again',
+  '订阅失败：{msg}': 'Subscribe failed: {msg}',
+  '已开启通知，下完种子会通知你': 'Notifications enabled — you will be told when a torrent finishes',
+  '已关闭通知': 'Notifications turned off',
+  '还没有设备订阅，先点「启用通知」': 'No device is subscribed yet — click “Enable notifications” first',
+  '点太快了，稍等一下再发': 'Too fast — wait a moment and send again',
+  '已发往 {n} 台设备，通知应在一两秒内出现': 'Sent to {n} device(s) — the notification should appear within a second or two',
+  '发送失败：{msg}': 'Send failed: {msg}',
   'html.set.cache': 'Cover cache',
   'html.set.clearScan': 'Clear scan cache',
   'html.set.clearTvdb': 'Clear TVDB cache',
@@ -698,6 +745,14 @@ const ZH = {
   'html.set.titleOff': '只显示原始文件名',
   'html.set.titleMedia': '媒体名为主 · 原始文件名为副',
   'html.set.titleOriginal': '原始文件名为主 · 媒体名为副',
+
+  /* ── 下载完成通知（Web Push） ── */
+  'html.set.push': '下载完成通知',
+  'html.set.pushOn': '启用通知',
+  'html.set.pushTest': '发送测试通知',
+  'html.set.pushOff': '关闭通知',
+  'html.set.pushHint':
+    '有些种子要下几个小时。下完时由浏览器推送服务发一条系统通知，页面关着也能收到。判定依据是进度从「未完成」越过 100% 的那一刻，重启服务不会把历史记录重新播报一遍；同时完成多个只发一条汇总。订阅地址与 VAPID 密钥保存在本机 <code>data/push.json</code>，服务端只给浏览器厂商的推送服务投递，消息内容不经过第三方。浏览器要求安全上下文：手机用 <code>http://局域网IP</code> 访问时无法启用，需 <code>https</code>（反向代理亦可）；<code>127.0.0.1</code> / <code>localhost</code> 不受限制。iOS 需先「添加到主屏幕」，从主屏图标打开后才会出现启用按钮。',
   'html.set.cache': '封面缓存',
   'html.set.clearScan': '清空扫描缓存',
   'html.set.clearTvdb': '清空 TVDB 缓存',

@@ -17,9 +17,12 @@ import { readFile, writeFile, stat } from 'node:fs/promises';
 import { createReadStream, openSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createCovers } from './lib/covers.mjs';
 import { createSpeedLog } from './lib/speedlog.mjs';
+import { createNotify } from './lib/notify.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -191,6 +194,73 @@ async function proxy(req, res, rawBody) {
   res.end(req.method === 'HEAD' ? undefined : buf);
 }
 
+/**
+ * 静态资源：ETag / 304 + gzip·brotli 压缩
+ *
+ * 之前只发 `cache-control: no-cache`：语义是「可以存，但每次都要问服务器」，
+ * 可服务端既没给 ETag 也没给 Last-Modified，这个「问」根本无从比对，于是每个
+ * 请求都是完整的 200 + 全量 body —— 首屏四个文件 419KB 原样重传。nginx 之所以
+ * 让人觉得「有缓存」，是因为它默认补了 ETag 和 gzip，不是因为缓存本身由它提供。
+ *
+ * 另外补上压缩：这里没做任何 content-encoding，419KB 的文本实际压缩后只要 124KB。
+ * 压缩结果按 (size, mtime) 缓存，改文件自动失效，不会每次请求重压。
+ */
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg', '.webmanifest', '.txt', '.map']);
+const COMPRESS_MIN = 1024; // 太小压了反而更大，不值得
+
+const gzipAsync = promisify(zlib.gzip);
+const brotliAsync = promisify(zlib.brotliCompress);
+/** file → { sig, out: { gzip?: Buffer, br?: Buffer } } */
+const encCache = new Map();
+const ENC_CACHE_MAX = 64;
+
+function parseQ(header) {
+  const out = new Map();
+  for (const part of String(header || '').split(',')) {
+    const [name, ...params] = part.trim().toLowerCase().split(';');
+    if (!name) continue;
+    let q = 1;
+    for (const p of params) {
+      const m = /^\s*q\s*=\s*([0-9.]+)\s*$/.exec(p);
+      if (m) q = Number(m[1]);
+    }
+    out.set(name, q);
+  }
+  return out;
+}
+
+/** 按 q 值挑压缩算法；br 压缩率更好，优先 */
+function negotiateEncoding(header) {
+  const q = parseQ(header);
+  const ok = (n) => (q.get(n) === undefined ? 0 : q.get(n));
+  if (ok('br') > 0) return 'br';
+  if (ok('gzip') > 0 || ok('x-gzip') > 0) return 'gzip';
+  if (ok('*') > 0) return 'gzip'; // 通配：保守选 gzip
+  return null;
+}
+
+async function compressOnce(file, sig, enc) {
+  let hit = encCache.get(file);
+  if (!hit || hit.sig !== sig) {
+    hit = { sig, out: {} };
+    encCache.set(file, hit);
+    if (encCache.size > ENC_CACHE_MAX) encCache.delete(encCache.keys().next().value);
+  }
+  if (hit.out[enc]) return hit.out[enc];
+  const src = await readFile(file);
+  const buf =
+    enc === 'br'
+      ? await brotliAsync(src, {
+          params: {
+            [zlib.constants.BROTLI_PARAM_QUALITY]: 9, // 11 只多压 2~3%，耗时却是数倍
+            [zlib.constants.BROTLI_PARAM_SIZE_HINT]: src.length,
+          },
+        })
+      : await gzipAsync(src, { level: 9 });
+  hit.out[enc] = buf;
+  return buf;
+}
+
 async function serveStatic(req, res, urlPath) {
   let rel = decodeURIComponent(urlPath.split('?')[0]);
   if (rel === '/' || rel === '') rel = '/index.html';
@@ -199,22 +269,81 @@ async function serveStatic(req, res, urlPath) {
     res.writeHead(403).end('Forbidden');
     return;
   }
+
+  let info;
   try {
-    const info = await stat(file);
+    info = await stat(file);
     if (!info.isFile()) throw new Error('not a file');
-    // sw.js 绝不允许被任何一层缓存（尤其 iOS PWA 对 SW 更新检查本来就很懒）
-    const noStore = urlPath.split('?')[0] === '/sw.js';
-    res.writeHead(200, {
-      'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
-      'cache-control': noStore ? 'no-store' : 'no-cache',
-      'content-length': String(info.size),
-    });
-    if (req.method === 'HEAD') return res.end();
-    createReadStream(file).pipe(res);
   } catch {
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
     res.end('Not found');
+    return;
   }
+
+  const ext = path.extname(file).toLowerCase();
+  // sw.js 绝不允许被任何一层缓存（尤其 iOS PWA 对 SW 更新检查本来就很懒）
+  const noStore = rel === '/sw.js';
+  // index.html 是「版本号入口」：里面写着 app.js?v=…，它自己被缓存住就永远换不了版本
+  const sig = `${info.size.toString(36)}-${Math.round(info.mtimeMs).toString(36)}`;
+  const maybeEnc =
+    !noStore && COMPRESSIBLE.has(ext) && info.size >= COMPRESS_MIN
+      ? negotiateEncoding(req.headers['accept-encoding'])
+      : null;
+  // 表示（identity / gzip / br）不同，标识也必须不同，否则中间缓存可能把
+  // 压缩版发给不支持的客户端
+  const etag = `"${sig}${maybeEnc ? `-${maybeEnc}` : ''}"`;
+  const lastMod = new Date(info.mtimeMs).toUTCString();
+
+  const headers = {
+    'content-type': MIME[ext] || 'application/octet-stream',
+    'cache-control': noStore ? 'no-store' : 'no-cache',
+    etag,
+    'last-modified': lastMod,
+    vary: 'accept-encoding',
+  };
+
+  // 条件请求：命中就不必再读文件、更不必压缩
+  const ims = req.headers['if-modified-since'];
+  const notModified = noStore
+    ? false
+    : req.headers['if-none-match'] === etag ||
+      (!req.headers['if-none-match'] &&
+        ims &&
+        !Number.isNaN(Date.parse(ims)) &&
+        Date.parse(ims) >= Math.floor(info.mtimeMs / 1000) * 1000);
+
+  if (notModified) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+
+  let body = null;
+  if (maybeEnc) {
+    try {
+      body = await compressOnce(file, sig, maybeEnc);
+      // 1KB 以上的文本不会被压大；真出现就说明这内容本身已压缩过，退回明文
+      if (body && body.length >= info.size) body = null;
+    } catch {
+      body = null;
+    }
+    if (body) {
+      headers['content-encoding'] = maybeEnc;
+      headers['content-length'] = String(body.length);
+    }
+  }
+  if (!body) {
+    // 压缩失败或反而更大：ETag 不能留着 -br 后缀，否则标识的表示与实际发出的不符
+    if (maybeEnc) headers.etag = `"${sig}"`;
+    headers['content-length'] = String(info.size);
+  }
+
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') return res.end();
+  if (body) return res.end(body);
+  createReadStream(file)
+    .on('error', () => res.destroy())
+    .pipe(res);
 }
 
 function json(res, status, data) {
@@ -260,6 +389,17 @@ const speedlog = createSpeedLog({
     return qbFetch(p);
   },
   onLog: (m) => console.warn(`[speed] ${m}`),
+});
+
+/* 下载完成通知：订阅与 VAPID 密钥存 data/push.json，有人订阅后才开始轮询 */
+const notify = createNotify({
+  dataDir: DATA_DIR,
+  readBody,
+  qbFetch: async (p) => {
+    if (!sid) await ensureSid();
+    return qbFetch(p);
+  },
+  onLog: (m) => console.warn(`[push] ${m}`),
 });
 
 const server = http.createServer(async (req, res) => {
@@ -312,6 +452,12 @@ const server = http.createServer(async (req, res) => {
 
     if (urlPath.startsWith('/__cover')) {
       const handled = await covers.handle(req, res, new URL(urlPath, 'http://localhost'));
+      if (handled) return;
+    }
+
+    // 下载完成通知：订阅管理、测试推送、VAPID 公钥
+    if (urlPath.startsWith('/__push')) {
+      const handled = await notify.handle(req, res, new URL(urlPath, 'http://localhost'));
       if (handled) return;
     }
 
@@ -368,6 +514,7 @@ function lanAddresses() {
 await loadConfig();
 await covers.ready();
 await speedlog.ready();
+await notify.ready();
 
 if (process.argv.includes('--check')) {
   // 自检：确认上游可用后退出，供脚本使用
@@ -459,6 +606,7 @@ function startListening() {
   server.listen(config.port, '0.0.0.0', () => {
     const lan = lanAddresses();
     speedlog.start();
+    notify.start();
     console.log('');
     console.log('  qBWebUI 已启动');
     console.log(`  本机   http://127.0.0.1:${config.port}`);

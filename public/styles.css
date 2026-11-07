@@ -197,13 +197,26 @@ small { font-size: 11px; }
   border-right: 1px solid var(--line);
   backdrop-filter: blur(20px);
   z-index: 30;
-  /* 矮屏（SE 这种 667px）放不下全部内容时整体可滚，
-     否则分类 / 标签会被 flex 压扁、内容直接被裁掉 */
-  overflow-y: auto;
+  /* 整栏不再滚：分类 / 标签那块自己滚，速度卡片和剩余空间永远钉在底部。
+     否则标签一多，页脚就被顶到屏幕外，只能滑一下才看得见。 */
+  overflow: hidden;
   overscroll-behavior: contain;
   scrollbar-width: none;
 }
 .sidebar::-webkit-scrollbar { display: none; }
+
+/* 导航 + 分类 + 标签：占满剩余高度，内容超出时自己滚 */
+.side-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.side-body::-webkit-scrollbar { display: none; }
 
 .side-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 6px 0; }
 
@@ -322,24 +335,32 @@ small { font-size: 11px; }
 }
 
 .side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 12px; }
-.speed-block {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
-  padding: 11px;
+/* 侧边栏底部一张卡：区间按钮 → 该区间的量（+ 累计对照）→ 曲线。
+   三者是同一个口径，拆成两张卡会让人以为是两套数据。 */
+.flow-card {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 9px 11px 10px;
   border-radius: var(--radius);
   background: var(--surface-2);
   border: 1px solid var(--line);
 }
-.sp { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.sp-ico {
-  width: 26px; height: 26px; flex: none;
-  display: grid; place-items: center;
-  border-radius: 8px;
+/* 区间名 + 上下行量。以前是三列表格（表头 下载/上传 + 数值行），
+   在 180px 宽的侧边栏里表头是个孤零零的空首格，两个数字还会跟「近 24 小时」顶到一起；
+   改成「一行标签 + 一行数值」，省掉表头，箭头和颜色跟底部「流量」那行同一个写法。 */
+.flow-sum { display: flex; flex-direction: column; gap: 3px; }
+.flow-lab {
+  font-size: 10.5px; color: var(--text-mute);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.sp-dl .sp-ico { background: color-mix(in srgb, var(--dl) 16%, transparent); color: var(--dl); }
-.sp-up .sp-ico { background: color-mix(in srgb, var(--up) 16%, transparent); color: var(--up); }
-.sp-ico svg { width: 14px; height: 14px; }
-.sp b { display: block; font-size: 12.5px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sp small { color: var(--text-mute); font-size: 10.5px; }
+.flow-vals { display: flex; align-items: baseline; gap: 16px; }
+.flow-val {
+  display: inline-flex; align-items: baseline; gap: 3px;
+  font-size: 12px; font-weight: 600;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.flow-val i { font-style: normal; font-size: 9.5px; font-weight: 400; }
+.flow-dl i { color: var(--dl); }
+.flow-up i { color: var(--up); }
 
 .side-meter { padding: 0 4px; }
 .meter-row {
@@ -356,19 +377,19 @@ small { font-size: 11px; }
   background: linear-gradient(90deg, var(--accent), var(--accent-2));
   transition: width 600ms var(--ease);
 }
+/* 累计流量：跟区间无关，所以不放在上面那张卡里，跟剩余空间同一行样式 */
+.meter-total { margin: 9px 0 0; }
+.meter-total .tot-vals {
+  display: flex; align-items: baseline; gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.meter-total .tot-vals i { font-style: normal; font-size: 10px; line-height: 1; }
+.meter-total .tot-dl { color: var(--dl); }
+.meter-total .tot-up { color: var(--up); }
+.meter-total .tot-vals b { font-size: 11.5px; font-weight: 600; }
+.meter-total .tot-vals i + b { margin-right: 6px; }
 
 /* 速度折线：侧边栏和移动端概览共用同一段 svg，只有容器高度不同 */
-.side-spark {
-  padding: 10px 11px 6px;
-  border-radius: var(--radius);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-}
-.spark-head {
-  display: flex; align-items: baseline; justify-content: space-between;
-  font-size: 11px; color: var(--text-mute); margin-bottom: 4px;
-}
-.spark-head b { font-weight: 600; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .spark { height: 40px; position: relative; }
 .spark .spark-svg { display: block; width: 100%; height: 100%; }
 /* 曲线右端的实时点：跟着当前下载速度上下走，带一圈呼吸光晕 */
@@ -393,8 +414,49 @@ small { font-size: 11px; }
   font-size: 11px; color: var(--text-mute);
 }
 /* 上游连不上：数据停在过去某一刻，调暗 + 换色，提示它不是实时的 */
-.spark-head b.is-stale { color: #f0a020; }
 .spark.is-stale { opacity: 0.45; }
+/* 期间切换：侧边栏和概览共用一组按钮，只有宽度不同 */
+.spark-range {
+  display: flex; gap: 3px; padding: 3px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.spark-range button {
+  flex: 1 1 0; min-width: 0;
+  padding: 3px 2px;
+  border-radius: 6px;
+  font-size: 10.5px; line-height: 1.35;
+  color: var(--text-mute);
+  white-space: nowrap;
+  transition: var(--fast);
+}
+.spark-range button:hover { color: var(--text); }
+.spark-range button.is-active {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+/* 期间流量：↓ 下载量  ↑ 上传量 …… 峰值 */
+.spark-vol {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px;
+  margin-top: 4px;
+  font-size: 10.5px; color: var(--text-mute);
+  font-variant-numeric: tabular-nums;
+}
+.spark-vol b { font-weight: 600; color: var(--text-dim); }
+/* 只剩峰值一项：靠右贴住曲线末端，跟图表右边缘对齐 */
+.spark-vol .spark-peak { margin-left: auto; white-space: nowrap; }
+.spark-vol b.is-stale, .spark-foot b.is-stale { color: #f0a020; }
+.card-block .spark-range { gap: 4px; padding: 4px; }
+.card-block .spark-range button { padding: 5px 2px; font-size: 11.5px; }
+/* 四项统计两两一行：手机上挤成 3+1 会把「平均上传」单独甩到下一行。
+   两个类名是为了盖住后面 .mini-stats 的 3 列规则（同优先级、后写的赢）。 */
+.mini-stats.spark-stats { grid-template-columns: repeat(2, 1fr); }
+@media (min-width: 560px) {
+  .mini-stats.spark-stats { grid-template-columns: repeat(4, 1fr); }
+}
+
 .block-sub { margin-left: auto; font-size: 10.5px; font-weight: 500; color: var(--text-mute); }
 .spark-lg { height: 64px; }
 .spark-foot {
@@ -410,7 +472,7 @@ small { font-size: 11px; }
 
 /* 矮屏上给侧边栏省点高度，剩下的交给 .sidebar 自己滚 */
 @media (max-height: 760px) {
-  .side-spark { padding: 8px 10px 4px; }
+  .flow-card { padding: 8px 10px 6px; gap: 6px; }
   .spark { height: 32px; }
 }
 
@@ -1873,6 +1935,14 @@ input:checked + .checkbox::after { opacity: 1; transform: rotate(-45deg) scale(1
 .block-title svg { width: 15px; height: 15px; color: var(--accent); }
 .card-block .btn { align-self: flex-start; height: 32px; font-size: 12.5px; }
 .hint { margin: 0; font-size: 11.5px; color: var(--text-mute); line-height: 1.5; }
+/* 通知状态行：靠左侧小圆点的颜色区分「已启用 / 未启用 / 当前不可用」 */
+.push-state { display: flex; align-items: baseline; gap: 7px; }
+.push-state::before {
+  content: ''; flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--text-mute);
+}
+.push-state.is-on::before { background: var(--up); box-shadow: 0 0 0 3px color-mix(in srgb, var(--up) 20%, transparent); }
+.push-state.is-warn::before { background: var(--warn); }
 
 .mini-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .mini-stats > div {

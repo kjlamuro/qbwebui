@@ -6,7 +6,7 @@
 // 注意：翻译函数故意导入成 tr，不是 t —— 代码里 t 是「种子对象」的惯用局部变量名
 // （createRow(t) / updateRow(el, t) / renderDetail 里的 const t = state.map.get(hash)），
 // 若叫 t 会被这些局部变量遮蔽，点到详情面板就 TypeError: t is not a function。
-import { t as tr, getLang, setLang, onLangChange, localeTag, applyDom, bootI18n } from './i18n.js?v=20261026prev';
+import { t as tr, getLang, setLang, onLangChange, localeTag, applyDom, bootI18n } from './i18n.js?v=20261107flow6';
 
 /* 先把静态文案铺成目标语言，再往下跑业务逻辑 —— head 里的内联脚本已经把 body 藏住了，
    这一步在同一次任务里完成，所以不会看到中文闪一下再变英文。 */
@@ -15,6 +15,8 @@ bootI18n();
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const isMobile = () => window.matchMedia('(max-width: 900px)').matches;
+/* 软键盘设备：这类设备上任何隐式 focus 都会把键盘顶出来，只有用户主动点编辑框才该弹 */
+const hasSoftKeyboard = () => isMobile() || window.matchMedia('(hover: none) and (pointer: coarse)').matches;
 
 const LS = {
   theme: 'qb.theme',
@@ -751,14 +753,29 @@ function renderCounts() {
   $('#selectAll').checked = allChecked;
 }
 
-/* ══════════ 全局速度 / 空间 ══════════ */
+/* ══════════ 累计流量 / 空间 ══════════ */
 function renderServer() {
   const s = state.server || {};
   $('#topDl').textContent = fmtSpeed(s.dl_info_speed || 0);
   $('#topUp').textContent = fmtSpeed(s.up_info_speed || 0);
   $('#topPeers').textContent = s.total_peer_connections ?? 0;
-  $('#sideDl').textContent = fmtSpeed(s.dl_info_speed || 0);
-  $('#sideUp').textContent = fmtSpeed(s.up_info_speed || 0);
+
+  // 左下角放累计流量：alltime_* 是 qB 记的历史总量（重启不清零），
+  // dl/up_info_data 是本次运行，放进 title —— 想核对「今天跑了多少」也有据可查。
+  // 老版本 qB 没有 alltime 字段时回落到本次运行量，总比显示 0 强。
+  const allDl = Number(s.alltime_dl) || Number(s.dl_info_data) || 0;
+  const allUp = Number(s.alltime_ul) || Number(s.up_info_data) || 0;
+  const sessionTitle = tr('本次运行 ↓ {dl} · ↑ {up}', {
+    dl: fmtBytes(Number(s.dl_info_data) || 0),
+    up: fmtBytes(Number(s.up_info_data) || 0),
+  });
+  for (const [id, total] of [['sideTotalDl', allDl], ['sideTotalUp', allUp]]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const text = fmtBytes(total);
+    if (el.textContent !== text) el.textContent = text;
+    el.title = sessionTitle;
+  }
 
   const free = s.free_space_on_disk || 0;
   const totalSize = state.list.reduce((a, t) => a + (t.size || 0), 0);
@@ -782,10 +799,45 @@ function renderServer() {
 /* ══════════ 速度折线（侧边栏 / 概览共用） ══════════ */
 /* 数据来自服务端常驻采样（/__speed），所以刷新页面、重启服务端都不会从 0 开始。
    这里只负责把它画成一条线：按时间轴铺满整个窗口，采样没铺满时线条从右侧长出来。 */
-const SPARK_WINDOW = 300;
-const SPARK = { data: null, at: 0, busy: false };
+/* 可选窗口：服务端 2 小时以内给 5 秒原始点，再长就换成分钟归档，否则一天的点传不动 */
+const SPARK_WINDOWS = [300, 1800, 3600, 86400];
+const SPARK_LS = 'qb.sparkWin';
+
+function readSparkWindow() {
+  const n = Number(localStorage.getItem(SPARK_LS));
+  return SPARK_WINDOWS.includes(n) ? n : 300;
+}
+
+const SPARK = { data: null, at: 0, busy: false, win: readSparkWindow() };
+
+/**
+ * 曲线点的实际间隔（取中位数）。
+ *
+ * 上游（qB）响应慢的时候，服务端一轮采样可能被拖到十几秒才回来一个点；
+ * 这时如果还拿固定的 15 秒当「断档」阈值，每个点都会被判成单独一段，
+ * 折线就碎成一串看不见的点——5 分钟档尤其明显。所以断档阈值按实际节奏算。
+ */
+function sparkCadence(points, fallbackMs = 5000) {
+  const d = [];
+  for (let i = 1; i < points.length; i++) {
+    const dt = points[i][0] - points[i - 1][0];
+    if (dt > 0) d.push(dt);
+  }
+  if (!d.length) return Math.max(1000, Number(fallbackMs) || 5000);
+  d.sort((a, b) => a - b);
+  return d[Math.floor(d.length / 2)];
+}
 
 /** 点集 → 若干段 path。中断（服务端重启 / 采样断档）就另起一段，别拉一条假直线连过去 */
+/* 纵向映射：上下各让出一点。0 值正好压在容器底边时，那条实线看着像卡片的下边框，
+   不像曲线；峰值顶到边也会被描边裁掉半根。viewBox 高 30、实际 40px，一单位约 1.33px。 */
+const SPARK_PAD_TOP = 2;
+const SPARK_PAD_BOT = 3;
+function sparkY(v, top, h) {
+  const r = top > 0 ? Math.min(1, Math.max(0, v / top)) : 0;
+  return h - SPARK_PAD_BOT - r * (h - SPARK_PAD_TOP - SPARK_PAD_BOT);
+}
+
 function sparkSegments(points, from, to, pick, top, h, gapMs) {
   const span = Math.max(1, to - from);
   const segs = [];
@@ -793,7 +845,7 @@ function sparkSegments(points, from, to, pick, top, h, gapMs) {
   let prevT = 0;
   for (const p of points) {
     const x = ((p[0] - from) / span) * 100;
-    const y = h - (Math.min(p[pick], top) / top) * (h - 2) - 1;
+    const y = sparkY(p[pick], top, h);
     const piece = `${x.toFixed(1)},${y.toFixed(1)}`;
     if (!cur || p[0] - prevT > gapMs) {
       cur = { d: `M${piece}`, x0: x.toFixed(1), x1: x.toFixed(1) };
@@ -824,24 +876,47 @@ function sparkFeed() {
   const live = { dl: Math.max(0, s.dl_info_speed || 0), up: Math.max(0, s.up_info_speed || 0) };
   const now = Date.now();
   const last = d.points[d.points.length - 1];
-  const gap = Math.max(12000, (d.interval || 5000) * 1.8);
+  /* 接不接实时点看的是「源采样还在不在跑」：曲线点是按时段聚合的，最后一个桶的时间戳
+     可能已经是 30 秒（24 小时档是 15 分钟）之前，按源采样间隔判断会一直判成「断档」，
+     线就停在离右边缘一小段的地方，而那个呼吸光点是按容器右缘定位的——两个错位，
+     看着像曲线断了。所以按实际采样节奏放宽一个桶的滞后，断连交给服务端的 stale 判断。 */
+  const cad = sparkCadence(d.points, d.sampleMs || d.interval || 5000);
+  const lag = Math.max(cad * 2, (Number(d.bucket) || 0) * 1000, 12000);
   // 断档太久就别硬接一条假线（服务端刚重启时会出现）
-  const ok = now - last[0] <= gap;
+  const ok = !stale && now - last[0] <= lag;
   const points = ok ? [...d.points, [now, live.dl, live.up]] : d.points;
   const to = Math.max(now, points[points.length - 1][0]);
   // 数据还没攒满窗口（服务端刚重启 / 刚装上）时，横轴就用现有跨度铺满，
   // 否则曲线会缩在最右边一条缝里，看着像「没有数据」
-  const from = Math.max(to - SPARK_WINDOW * 1000, points[0][0]);
+  const from = Math.max(to - SPARK.win * 1000, points[0][0]);
   return { points, from, to, max: d.max, interval: d.interval, live, ok, stale };
 }
 
 /** 横轴实际覆盖多久——别在只采了 30 秒的时候硬说「近 5 分钟」 */
+/** 当前所选区间本身该怎么称呼（没有数据时兜底用，别一律写成「近 5 分钟」） */
+function sparkNominalText(win = SPARK.win) {
+  const sec = SPARK_WINDOWS.includes(Number(win)) ? Number(win) : SPARK_WINDOWS[0];
+  if (sec >= 3600) return tr('近 {n} 小时', { n: Math.round(sec / 3600) });
+  return tr('近 {n} 分钟', { n: Math.round(sec / 60) });
+}
+
 function sparkRangeText(feed) {
   if (feed?.stale) return ''; // 断连时横轴范围没意义，别硬算出一个假数字
-  if (!feed || !Number.isFinite(feed.from) || !Number.isFinite(feed.to)) return tr('近 5 分钟');
-  const sec = Math.max(1, Math.round((feed.to - feed.from) / 1000));
-  if (sec >= 90) return tr('近 {n} 分钟', { n: Math.round(sec / 60) });
-  return tr('近 {n} 秒', { n: sec });
+  /* 抬头只写所选档位本身。
+     之前这里跟着「实际跨度」走：24 小时档攒够两小时数据后抬头写「近 2 小时」，
+     而上面亮着的是「24 小时」，两个数字对着看就像坏了。实际跨度改放 title，
+     鼠标停一下才需要这种细节，平时不该占着这行字。 */
+  return sparkNominalText();
+}
+
+/** 把秒数说成人话（「2 小时」「45 分钟」「40 秒」），给 title 用 */
+function sparkSpanText(sec) {
+  const s = Math.max(1, Math.round(sec));
+  const min = Math.max(1, Math.round(s / 60));
+  // 先按分钟凑整再判断：1 小时窗口实际跨度常常是 3599 秒，直接比 3600 会写成「60 分钟」
+  if (min >= 60) return tr('{n} 小时', { n: Math.round(s / 3600) });
+  if (s >= 90) return tr('{n} 分钟', { n: min });
+  return tr('{n} 秒', { n: s });
 }
 
 /**
@@ -850,11 +925,63 @@ function sparkRangeText(feed) {
  * 看着跟没有数据一样——峰值数字仍旧显示真峰值，只是不让它决定量程。
  */
 function sparkScale(feed) {
+  /* 只统计非零点。窗口里大半时间是空闲（0）时，把 0 也算进分位会让 95 分位落到 0，
+     量程跟着塌成 1 B/s —— 这时任何一个尖峰都会被顶到天花板，画出来就是几根一样高的
+     竖条，看着像坏了。所以非零点一个都没有时才走「没量程」那条分支。 */
   const vals = [];
-  for (const p of feed.points) vals.push(p[1], p[2]);
+  for (const p of feed.points) {
+    if (p[1] > 0) vals.push(p[1]);
+    if (p[2] > 0) vals.push(p[2]);
+  }
   vals.sort((a, b) => a - b);
   const q = vals.length ? vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.95))] : 0;
-  return Math.max(1, Math.max(q, feed.live?.dl || 0, feed.live?.up || 0) * 1.12);
+  const live = Math.max(feed.live?.dl || 0, feed.live?.up || 0);
+  // 全窗口没跑过流量：给个 1 KB/s 的地板，免得除零，也不至于把「刚好起步」的那点速度画满
+  if (!q) return Math.max(1024, live * 1.12);
+  /* 实时点也参与量程，但最多只给到 95 分位的 1.6 倍：
+     24 小时窗口里「此刻正好在猛下」这一个点，不该把前 23 小时的曲线压成一条贴底的直线。
+     超出的部分顶到上沿就算了——当前速度上面那排数字里有准确值。 */
+  return Math.max(1024, Math.max(q, Math.min(live, q * 1.6)) * 1.12);
+}
+
+/**
+ * 窗口内的峰值（下载 / 上传）。
+ * 服务端老版本（没重启 / 缓存里还是旧响应）不带 max 时，就从曲线点里自己挑，
+ * 免得峰值位置只剩一个「—」。
+ */
+function sparkPeaks() {
+  const d = SPARK.data;
+  let dl = Number(d?.max?.dl) || 0;
+  let up = Number(d?.max?.up) || 0;
+  if ((!dl || !up) && Array.isArray(d?.points)) {
+    for (const p of d.points) {
+      if (p[1] > dl) dl = p[1];
+      if (p[2] > up) up = p[2];
+    }
+  }
+  return { dl, up };
+}
+
+/**
+ * 区间流量的前端兜底：服务端没给 bytes 时（老版本 / 还没重启），
+ * 用曲线点自己按梯形积分算一遍，口径跟后端 history() 里那段保持一致。
+ * 没有这层兜底，升级后没重启的那段时间里，整排数字都是「—」，看着像坏了。
+ */
+function sparkBytesFallback(d) {
+  const pts = Array.isArray(d?.points) ? d.points : null;
+  if (!pts || pts.length < 2) return null;
+  const gapMs = Math.max(15000, (Number(d.sampleMs) || Number(d.interval) || 5000) * 3);
+  let dl = 0;
+  let up = 0;
+  let span = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const dt = (pts[i][0] - pts[i - 1][0]) / 1000;
+    if (dt <= 0 || dt * 1000 > gapMs) continue; // 断档跳过，不编数据
+    dl += ((pts[i][1] + pts[i - 1][1]) / 2) * dt;
+    up += ((pts[i][2] + pts[i - 1][2]) / 2) * dt;
+    span += dt;
+  }
+  return { dl: Math.round(dl), up: Math.round(up), span: Math.round(span) };
 }
 
 /** 整窗口真的一点流量都没有（qB 空闲 / 只在做种）——折线和峰值文字都不该装作有数据 */
@@ -876,21 +1003,22 @@ function sparkSvg(feed) {
   const H = 30;
   const from = feed.from ?? points[0][0];
   const to = feed.to ?? points[points.length - 1][0];
-  const gap = Math.max(15000, (feed.interval || 5000) * 3);
+  /* 断档判断用实际采样节奏的 2 倍：少一两个点不算断（采样偶尔抖一下），
+     整段缺失才另起一段。24 小时档一个点代表 15 分钟，缺一段就是半小时的空白，
+     所以还要兜住「点距的 1.8 倍」这个下限，别把长窗口的缺口连成假直线。 */
+  const gap = Math.max(sparkCadence(points, feed.interval || 5000) * 2, (feed.interval || 5000) * 1.8, 12000);
   // 两条线共用量程，才看得出上下行谁更占带宽
   const top = sparkScale(feed);
   const dl = sparkSegments(points, from, to, 1, top, H, gap);
   const up = sparkSegments(points, from, to, 2, top, H, gap);
   const line = (segs) => segs.map((s) => s.d).join(' ');
-  // 面积只补在每一段自己下面，断档处不会糊成一块
-  const area = dl.length === 1
-    ? `${dl[0].d} L${dl[0].x1},${H} L${dl[0].x0},${H} Z`
-    : '';
-  // 右端一个呼吸的光点：曲线在不在动，一眼就看出来（SVG 非等比缩放会把圆压扁，所以用 DOM）
-  const dotY = ((1 - Math.min(1, (feed.live?.dl || 0) / top)) * 100).toFixed(1);
+  /* 不画面积。之前在「只分一段」时补过一层 13% 的填充，看着像个三角挺好看，
+     但那只是断档刚好把曲线切成段的巧合：满速跑一段时，填充变成一整块灰蓝色方块，
+     右端还留着一条硬直的竖边，比不填更吵。180px 宽的图里两条线本身就够读了。 */
+  // 光点的纵向位置和曲线用同一套映射，否则点到末端时会和线错开几个像素
+  const dotY = ((sparkY(feed.live?.dl || 0, top, H) / H) * 100).toFixed(1);
   const dot = feed.ok ? `<i class="spark-dot" style="top:${dotY}%"></i>` : '';
   return `<svg class="spark-svg" viewBox="0 0 100 ${H}" preserveAspectRatio="none" aria-hidden="true">
-    ${area ? `<path d="${area}" fill="var(--dl)" opacity="0.13"/>` : ''}
     <path d="${line(up)}" fill="none" stroke="var(--up)" stroke-width="1.3" stroke-opacity="0.6" vector-effect="non-scaling-stroke"/>
     <path d="${line(dl)}" fill="none" stroke="var(--dl)" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
   </svg>${dot}`;
@@ -908,25 +1036,32 @@ function paintSpark() {
     }
   }
   const range = sparkRangeText(feed);
-  for (const id of ['sideSparkRange', 'statsSparkRange']) {
-    const el = document.getElementById(id);
-    if (el && el.textContent !== range) el.textContent = range;
-  }
+  const rangeEl = document.getElementById('statsSparkRange');
+  if (rangeEl && rangeEl.textContent !== range) rangeEl.textContent = range;
   /* 连不上了就得说清楚：曲线会停在最后一次采到的时刻一动不动，
      不标一句，看起来和界面卡死毫无区别。 */
   const stale = !!(feed?.stale ?? SPARK.data?.stale);
   // 曲线区已经用空态写了「已断连」时，峰值位置就别重复第二遍
   const usingEmpty = !feed || !Array.isArray(feed.points) || feed.points.length < 2;
-  const peak = SPARK.data?.max || { dl: 0, up: 0 };
+  const pk = sparkPeaks();
+  /* 侧边栏只有一百多像素宽，两个方向一起写会挤成一坨：只报这一窗口里更大的那个方向，
+     另一个方向放进 title。这样「峰值 ↓ 0 B/s」那种读上去像坏了的行就不会出现。 */
   const txt = stale
     ? (usingEmpty ? '' : tr('已断连'))
-    : sparkIdle(feed)
+    : sparkIdle(feed) || (!pk.dl && !pk.up)
       ? '' // 空闲时峰值必然是 0，再写「峰值 ↓ —」只会让人以为读坏了
-      : tr('峰值 ↓ {v}', { v: fmtSpeed(peak.dl) });
+      : pk.dl >= pk.up
+        ? tr('峰值 ↓ {v}', { v: fmtSpeed(pk.dl) })
+        : tr('峰值 ↑ {v}', { v: fmtSpeed(pk.up) });
+  const tipParts = [];
+  if (pk.dl > 0) tipParts.push(`${tr('峰值下载')} ${fmtSpeed(pk.dl)}`);
+  if (pk.up > 0) tipParts.push(`${tr('峰值上传')} ${fmtSpeed(pk.up)}`);
+  const tip = tipParts.join(' · ');
   for (const id of ['sideSparkPeak', 'statsSparkPeak']) {
     const el = document.getElementById(id);
     if (!el) continue;
     if (el.textContent !== txt) el.textContent = txt;
+    if (tip && el.title !== tip) el.title = tip;
     el.classList.toggle('is-stale', stale);
   }
   // 断连时把曲线整块调暗，跟正常状态区分开
@@ -934,15 +1069,88 @@ function paintSpark() {
     const el = document.getElementById(id);
     if (el) el.classList.toggle('is-stale', stale);
   }
+  paintSparkVolume(feed);
+  paintSparkWindow();
 }
+
+/**
+ * 期间流量统计：下载量 / 上传量 / 平均速度。
+ * 侧边栏顶部那张小表的第一行、概览卡里的四格都取自这里；
+ * 第二行的「累计」是 qB 记的历史总量，由 renderServer() 写，两者口径别混。
+ */
+function paintSparkVolume(feed = sparkFeed()) {
+  const d = SPARK.data;
+  // 服务端新版直接给区间积分；老版本（或升级后还没重启）没有 bytes，就用曲线点自己积分兜底
+  const bytes = d?.bytes || sparkBytesFallback(d);
+  // 一点数据都没有（刚装上 / 断连）时别显示「0 B」，那看着像真的没跑过流量
+  const blank = !feed || !Array.isArray(feed.points) || feed.points.length < 2 || !bytes;
+  const span = Number(d?.span) || Number(bytes?.span) || 0;
+  const avg = (v) => (blank || !span ? '—' : v > 0 ? fmtSpeed(Math.round(v / span)) : '0 B/s');
+  const val = (v) => (blank ? '—' : fmtBytes(v));
+  const cells = {
+    sideRangeDl: val(bytes?.dl || 0),
+    sideRangeUp: val(bytes?.up || 0),
+    statsSparkDl: val(bytes?.dl || 0),
+    statsSparkUp: val(bytes?.up || 0),
+    statsSparkAvgDl: avg(bytes?.dl || 0),
+    statsSparkAvgUp: avg(bytes?.up || 0),
+  };
+  for (const [id, text] of Object.entries(cells)) {
+    const el = document.getElementById(id);
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+  // 区间那行的抬头：跟着所选窗口走，实际覆盖多久放 title（数据还没攒满时要能看出来）
+  const lab = document.getElementById('cumRangeLab');
+  const labText = sparkRangeText(feed) || sparkNominalText();
+  if (lab && lab.textContent !== labText) lab.textContent = labText;
+  if (lab) {
+    const cover = span > 0 && SPARK.win && span < SPARK.win * 0.9
+      ? tr('实际已统计 {v}', { v: sparkSpanText(span) })
+      : '';
+    if (lab.title !== cover) lab.title = cover;
+  }
+}
+
+/** 让所有窗口切换按钮的高亮跟上当前选择（侧边栏和概览各一组） */
+function paintSparkWindow() {
+  $$('[data-spark-win]').forEach((btn) => {
+    const on = Number(btn.dataset.sparkWin) === SPARK.win;
+    btn.classList.toggle('is-active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+
+function setSparkWindow(win) {
+  const next = Number(win);
+  if (!SPARK_WINDOWS.includes(next) || next === SPARK.win) return;
+  SPARK.win = next;
+  localStorage.setItem(SPARK_LS, String(next));
+  // 旧窗口的数据先清掉：留着会让新窗口的前一帧画着旧曲线、配着新标签
+  SPARK.data = null;
+  SPARK.at = 0;
+  paintSpark();
+  loadSpark(true);
+}
+
+/* 概览里的按钮是打开时才生成的，所以走事件委托而不是逐个绑定 */
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-spark-win]');
+  if (btn) setSparkWindow(btn.dataset.sparkWin);
+});
 
 async function loadSpark(force = false) {
   const now = Date.now();
   if (SPARK.busy) return;
-  if (!force && now - SPARK.at < 4000) return;
+  // 窗口越长回的点越多，别拿 4 秒一轮的节奏去拉一天的曲线
+  const minGap = SPARK.win > 3600 ? 15000 : 4000;
+  if (!force && now - SPARK.at < minGap) return;
   SPARK.busy = true;
+  const win = SPARK.win;
   try {
-    SPARK.data = await localJson(`/__speed?window=${SPARK_WINDOW}`);
+    const data = await localJson(`/__speed?window=${win}`);
+    // 请求在路上时用户可能又切了窗口，回来的旧数据直接丢掉
+    if (win !== SPARK.win) return;
+    SPARK.data = data;
     SPARK.at = now;
     paintSpark();
   } catch {
@@ -3294,17 +3502,26 @@ function closePathMenu() {
   $('#addPath')?.setAttribute('aria-expanded', 'false');
 }
 
+/* 程序自己 focus 时别让 focus 监听把刚关掉的菜单又顶开 */
+let quietFocus = false;
+
 function applyPath(p) {
   const path = trimPath(p);
   if (!path) return;
-  $('#addPath').value = path;
+  const input = $('#addPath');
+  input.value = path;
   rememberPath(path);
   updatePathHint();
   closePathMenu();
-  $('#addPath').focus();
+  // 桌面：选完把焦点还给输入框，键盘流可以接着改；手机：绝不能 focus，
+  // 否则点一下历史目录就弹软键盘——键盘只在用户主动点编辑框时才该出现
+  if (hasSoftKeyboard()) return;
+  quietFocus = true;
+  input.focus();
+  requestAnimationFrame(() => { quietFocus = false; });
 }
 
-$('#addPath').addEventListener('focus', () => openPathMenu());
+$('#addPath').addEventListener('focus', () => { if (!quietFocus) openPathMenu(); });
 $('#addPath').addEventListener('click', () => openPathMenu());
 $('#pathToggle').addEventListener('mousedown', (e) => e.preventDefault());
 $('#pathToggle').addEventListener('click', () => {
@@ -4217,6 +4434,7 @@ async function openSettings() {
   if (lt) lt.value = state.listTitleMode;
   refreshCacheInfo();
   refreshTvdbInfo();
+  refreshPushState();
   // 真机视口/安全区读数：iOS 适配排障用，平时就是一行小字
   const vp = $('#setViewportInfo');
   if (vp) {
@@ -4604,11 +4822,23 @@ function openStats() {
     </div>
     <div class="card-block">
       <div class="block-title"><svg><use href="#i-activity"/></svg>${esc(tr('速度趋势'))}<small class="block-sub" id="statsSparkRange">${esc(tr('近 5 分钟'))}</small></div>
+      <div class="spark-range" role="group" aria-label="${esc(tr('统计区间'))}">
+        <button type="button" data-spark-win="300">${esc(tr('5 分钟'))}</button>
+        <button type="button" data-spark-win="1800">${esc(tr('30 分钟'))}</button>
+        <button type="button" data-spark-win="3600">${esc(tr('1 小时'))}</button>
+        <button type="button" data-spark-win="86400">${esc(tr('24 小时'))}</button>
+      </div>
       <div class="spark spark-lg" id="statsSpark"></div>
       <div class="spark-foot">
         <span class="lg lg-dl">${esc(tr('下载'))}</span>
         <span class="lg lg-up">${esc(tr('上传'))}</span>
         <b id="statsSparkPeak">—</b>
+      </div>
+      <div class="mini-stats spark-stats">
+        <div><small>${esc(tr('下载量'))}</small><b id="statsSparkDl">—</b></div>
+        <div><small>${esc(tr('上传量'))}</small><b id="statsSparkUp">—</b></div>
+        <div><small>${esc(tr('平均下载'))}</small><b id="statsSparkAvgDl">—</b></div>
+        <div><small>${esc(tr('平均上传'))}</small><b id="statsSparkAvgUp">—</b></div>
       </div>
     </div>
     <div class="card-block">
@@ -4974,6 +5204,233 @@ $('#setCheckUpdate')?.addEventListener('click', async () => {
     btn.disabled = false;
   }
 });
+
+/* ══════════ 下载完成通知（Web Push） ══════════
+ *
+ * 浏览器侧只做三件事：要权限、拿订阅、把订阅交给服务端。真正的「谁下完了」由
+ * 服务端轮询判断 —— 页面关着的时候前端一行代码都不会执行，通知却必须照发。
+ *
+ * 安全上下文是硬门槛：PushManager 只在 https 或 localhost 下存在，用局域网
+ * http:// 访问的手机根本拿不到这个 API。这里不假装降级，直接把原因写进状态行。
+ */
+
+const PUSH_KEY_LS = 'qb.pushkey'; // 当前这条订阅是用哪把 VAPID 公钥建的
+
+const b64ToBytes = (s) => {
+  const pad = '='.repeat((4 - (s.length % 4)) % 4);
+  const raw = atob((s + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+};
+
+const isIosDevice = () => /iPad|iPhone|iPod/.test(navigator.userAgent)
+  || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches
+  || navigator.standalone === true;
+
+/** 返回不能启用推送的原因；空串表示可以 */
+function pushBlockReason() {
+  if (!window.isSecureContext) return 'insecure';
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return 'unsupported';
+  // iOS 16.4+ 只在「添加到主屏幕」的独立应用里开放 Web Push
+  if (isIosDevice() && !isStandalone()) return 'ios';
+  return '';
+}
+
+function pushReasonText(reason) {
+  if (reason === 'insecure') return tr('当前是 http 访问（{host}），浏览器只在安全上下文里提供推送；请用 https 反代，或改用 127.0.0.1 打开', { host: location.host });
+  if (reason === 'unsupported') return tr('这个浏览器不支持 Web Push');
+  if (reason === 'ios') return tr('iOS 需先「添加到主屏幕」，从主屏图标打开后才允许推送');
+  return '';
+}
+
+/** 取到已激活的 SW；没注册就注册一个，8 秒还没 active 就当失败 */
+async function ensureServiceWorker() {
+  if (!('serviceWorker' in navigator)) return null;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (!reg) await navigator.serviceWorker.register('/sw.js');
+    return await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+async function bridgePush(path, body) {
+  const res = await fetch(path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: 'no-store',
+  });
+  let data = {};
+  try { data = await res.json(); } catch { /* 空响应 */ }
+  return { status: res.status, ok: res.ok, ...data };
+}
+
+async function currentPushSub() {
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    return (await reg?.pushManager?.getSubscription()) || null;
+  } catch {
+    return null;
+  }
+}
+
+let pushBusy = false;
+
+/** 刷新状态行与按钮：本机是否订阅、服务端一共记了几台 */
+async function refreshPushState() {
+  const el = $('#pushState');
+  if (!el) return;
+  const btnOn = $('#pushEnable');
+  const btnOff = $('#pushOff');
+  const btnTest = $('#pushTest');
+  if (!btnOn) return;
+
+  el.className = 'hint push-state';
+  const reason = pushBlockReason();
+  const sub = reason ? null : await currentPushSub();
+  const perm = 'Notification' in window ? Notification.permission : 'denied';
+  let server = { count: 0 };
+  let serverOk = true;
+  try { server = await localJson('/__push/state'); } catch { serverOk = false; /* 服务端异常时只显示本机状态 */ }
+
+  let text = '';
+  let cls = '';
+  if (reason) {
+    text = pushReasonText(reason);
+    cls = 'is-warn';
+  } else if (perm === 'denied') {
+    text = tr('通知权限已被系统拒绝，请到浏览器的站点设置里重新允许');
+    cls = 'is-warn';
+  } else if (sub) {
+    if (serverOk && !server.count) {
+      // 浏览器里有订阅、服务端却一条都没有：换过实例、删过 data/push.json，
+      // 或者密钥被重置过。这种状态永远收不到推送，直接说清楚怎么修
+      text = tr('本机已订阅，但服务端没有这条记录（换过实例或重置过密钥），请点「关闭通知」再重新启用');
+      cls = 'is-warn';
+    } else {
+      text = server.count > 1
+        ? tr('已启用 · 本机已订阅 · 服务端记录 {n} 台设备', { n: server.count })
+        : tr('已启用 · 本机已订阅');
+      cls = 'is-on';
+    }
+  } else {
+    text = tr('未订阅 · 下完种子时给所有已订阅设备发一条系统通知');
+  }
+  el.textContent = text;
+  if (cls) el.classList.add(cls);
+
+  btnOn.hidden = Boolean(sub) && !reason;
+  btnOff.hidden = !sub && !reason;
+  btnTest.disabled = !sub;
+  if (server.last?.at) {
+    const d = new Date(server.last.at);
+    el.textContent += ` · ${tr('上次通知 {t}', { t: `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` })}`;
+  }
+}
+
+$('#pushEnable')?.addEventListener('click', async () => {
+  if (pushBusy) return;
+  const reason = pushBlockReason();
+  if (reason) { toast(pushReasonText(reason), 'err'); return; }
+  const btn = $('#pushEnable');
+  pushBusy = true;
+  btn.disabled = true;
+  try {
+    const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+    if (perm !== 'granted') { toast(tr('没有拿到通知权限，通知不会出现'), 'err'); return; }
+
+    const reg = await ensureServiceWorker();
+    if (!reg) { toast(tr('Service Worker 未就绪，刷新页面后再试'), 'err'); return; }
+
+    const { publicKey } = await localJson('/__push/key');
+    let sub = await reg.pushManager.getSubscription();
+
+    // 服务端重生成过 VAPID 密钥（删过 data/push.json）时，旧订阅永远收不到推送：
+    // endpoint 不变，但厂商会用新公钥校验签名并整条丢掉。这种情况必须重建订阅。
+    let savedKey = '';
+    try { savedKey = localStorage.getItem(PUSH_KEY_LS) || ''; } catch { /* 忽略 */ }
+    if (sub && savedKey && savedKey !== publicKey) {
+      const old = sub.endpoint;
+      await sub.unsubscribe().catch(() => {});
+      await bridgePush('/__push/unsubscribe', { endpoint: old }).catch(() => {});
+      sub = null;
+    }
+
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: b64ToBytes(publicKey),
+      });
+    }
+    try { localStorage.setItem(PUSH_KEY_LS, publicKey); } catch { /* 忽略 */ }
+
+    const out = await bridgePush('/__push/subscribe', {
+      subscription: sub.toJSON(),
+      lang: getLang(),
+      ua: navigator.userAgent,
+    });
+    if (!out.ok) { toast(tr('订阅失败：{msg}', { msg: out.message || `HTTP ${out.status}` }), 'err'); return; }
+    toast(tr('已开启通知，下完种子会通知你'), 'ok');
+  } catch (err) {
+    toast(tr('订阅失败：{msg}', { msg: err.message }), 'err');
+  } finally {
+    pushBusy = false;
+    btn.disabled = false;
+    refreshPushState();
+  }
+});
+
+$('#pushOff')?.addEventListener('click', async () => {
+  if (pushBusy) return;
+  pushBusy = true;
+  try {
+    const sub = await currentPushSub();
+    if (sub) {
+      const endpoint = sub.endpoint;
+      await sub.unsubscribe().catch(() => {});
+      await bridgePush('/__push/unsubscribe', { endpoint }).catch(() => {});
+    }
+    try { localStorage.removeItem(PUSH_KEY_LS); } catch { /* 忽略 */ }
+    toast(tr('已关闭通知'), 'ok');
+  } finally {
+    pushBusy = false;
+    refreshPushState();
+  }
+});
+
+$('#pushTest')?.addEventListener('click', async () => {
+  const btn = $('#pushTest');
+  btn.disabled = true;
+  try {
+    // 走完整链路：真加密、真投递到厂商推送服务。能弹出来才说明真的通了
+    const out = await bridgePush('/__push/test', {});
+    if (out.message === 'no-subscription') toast(tr('还没有设备订阅，先点「启用通知」'), 'err');
+    else if (out.message === 'too-fast') toast(tr('点太快了，稍等一下再发'), 'err');
+    else if (out.sent > 0) toast(tr('已发往 {n} 台设备，通知应在一两秒内出现', { n: out.sent }), 'ok');
+    else toast(tr('发送失败：{msg}', { msg: (out.errors && out.errors[0]) || `HTTP ${out.status}` }), 'err');
+  } catch (err) {
+    toast(tr('发送失败：{msg}', { msg: err.message }), 'err');
+  } finally {
+    btn.disabled = false;
+    refreshPushState();
+  }
+});
+
+/* 页面开着时收到推送：通知照弹（系统层面），这里顺手把列表刷一下，
+   免得用户切回来看到的是两秒前的旧进度 */
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (e.data?.type === 'qb-push' && !document.hidden) refreshNow();
+  });
+}
 
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator) || location.protocol !== 'http:' && location.protocol !== 'https:') return;
