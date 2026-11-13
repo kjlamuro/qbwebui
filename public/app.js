@@ -6,7 +6,7 @@
 // 注意：翻译函数故意导入成 tr，不是 t —— 代码里 t 是「种子对象」的惯用局部变量名
 // （createRow(t) / updateRow(el, t) / renderDetail 里的 const t = state.map.get(hash)），
 // 若叫 t 会被这些局部变量遮蔽，点到详情面板就 TypeError: t is not a function。
-import { t as tr, getLang, setLang, onLangChange, localeTag, applyDom, bootI18n } from './i18n.js?v=20261113add';
+import { t as tr, getLang, setLang, onLangChange, localeTag, applyDom, bootI18n } from './i18n.js?v=20261114stop';
 
 /* 先把静态文案铺成目标语言，再往下跑业务逻辑 —— head 里的内联脚本已经把 body 藏住了，
    这一步在同一次任务里完成，所以不会看到中文闪一下再变英文。 */
@@ -1651,6 +1651,26 @@ function withRetry(el, url) {
   return true;
 }
 
+/**
+ * 真正停掉一组播放器。只把元素从 DOM 里删掉是不够的。
+ *
+ * 桌面 Chromium / WebKit 移除播放中的 <video> 时会顺带暂停，但 iOS Safari
+ * （含主屏 PWA）不保证：媒体元素离开文档后可以不播画面、却继续输出音频轨，
+ * 音频会话和解码器也要等更久才释放 —— 表现就是「预览关了，声音还在响」。
+ * 所以显式 pause() 并卸载源，把停播从浏览器实现手里拿回来。
+ */
+function stopMedia(root) {
+  if (!root) return;
+  for (const m of root.querySelectorAll('video, audio')) {
+    try {
+      m.pause();
+      m.muted = true; // 兜底：就算音频设备还没释放，也先没有声音
+      m.removeAttribute('src'); // 断开 HTTP Range 流
+      m.load(); // 空源 load()：中止加载并释放解码器 / 音频会话
+    } catch { /* 个别浏览器对已卸载元素调用会抛，忽略 */ }
+  }
+}
+
 function renderViewer() {
   if (!viewerEl || !viewerState) return;
   const { kind, files, idx } = viewerState;
@@ -1674,6 +1694,7 @@ function renderViewer() {
   viewerEl.querySelector('.mv-zoomctl').hidden = kind !== 'image';
 
   const stage = viewerEl.querySelector('.mv-stage');
+  stopMedia(stage); // 换片时先把正在播的那个真正停掉（iOS 上仅删 DOM 不够）
   stage.innerHTML = '';
   stage.classList.remove('is-loading');
   viewerState.drag = null;
@@ -1837,6 +1858,7 @@ function viewerFallback(message) {
   if (!viewerEl || !viewerState) return;
   const f = viewerState.files[viewerState.idx];
   const stage = viewerEl.querySelector('.mv-stage');
+  stopMedia(stage); // 播不了的媒体也别留着占解码器 / 音频会话
   stage.classList.remove('is-loading');
   stage.innerHTML = `
     <div class="mv-fallback">
@@ -2051,7 +2073,8 @@ function closeViewer() {
   const el = viewerEl;
   viewerEl = null;
   viewerState = null;
-  el.remove(); // 移除 DOM 即停掉播放、释放解码器
+  stopMedia(el); // 先显式停播：iOS Safari 上仅移除 DOM 会让声音继续
+  el.remove();
   document.body.classList.remove('mv-open');
   document.removeEventListener('keydown', viewerKey);
   window.removeEventListener('resize', viewerResize);
