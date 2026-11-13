@@ -6,7 +6,7 @@
 // 注意：翻译函数故意导入成 tr，不是 t —— 代码里 t 是「种子对象」的惯用局部变量名
 // （createRow(t) / updateRow(el, t) / renderDetail 里的 const t = state.map.get(hash)），
 // 若叫 t 会被这些局部变量遮蔽，点到详情面板就 TypeError: t is not a function。
-import { t as tr, getLang, setLang, onLangChange, localeTag, applyDom, bootI18n } from './i18n.js?v=20261107flow6';
+import { t as tr, getLang, setLang, onLangChange, localeTag, applyDom, bootI18n } from './i18n.js?v=20261113add';
 
 /* 先把静态文案铺成目标语言，再往下跑业务逻辑 —— head 里的内联脚本已经把 body 藏住了，
    这一步在同一次任务里完成，所以不会看到中文闪一下再变英文。 */
@@ -198,7 +198,14 @@ async function api(path, opts = {}) {
     throw err;
   }
   const text = await res.text();
-  if (!res.ok) throw new Error(text.trim() || `HTTP ${res.status}`);
+  if (!res.ok) {
+    // 把状态码和原始 body 带出来：/torrents/add 在 qBittorrent 5.2 里「全部失败」是
+    // HTTP 409 + 纯文本 "Conflict"，单看 message 没法判断，调用方要自己解析。
+    const err = new Error(text.trim() || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.body = text;
+    throw err;
+  }
   return text;
 }
 
@@ -221,6 +228,65 @@ const post = (path, data) => {
 
 const torrentsAction = (action, hashes, extra = {}) =>
   post(`/torrents/${action}`, { hashes: hashes.join('|'), ...extra });
+
+/* ── /torrents/add 的返回解析 ──────────────────────────────
+   qBittorrent 5.2（WebAPI 2.14+）换了响应格式：
+     · 成功：200 + JSON {success_count, failure_count, pending_count, added_torrent_ids}
+     · 需要异步拉元数据（比如 http 链接）：202 + 同样的 JSON，pending_count > 0
+     · 全部失败（种子已在列表里等）：409 + 纯文本 "Conflict"
+   旧版（≤ 5.1）是 200 + 纯文本 "Ok." / "Fails."（失败也是 200）。
+   所以不能再用 /fail/i 直接匹配 body —— 成功 JSON 里的 failure_count 字段名就会命中，
+   种子明明加进去了却提示「qBittorrent 拒绝了该种子」。这里统一归一化。 */
+function parseAddSummary(text) {
+  if (!text.startsWith('{')) return null;
+  let r;
+  try { r = JSON.parse(text); } catch { return null; }
+  if (!r || typeof r !== 'object') return null;
+  if (!('success_count' in r) && !('failure_count' in r) && !('pending_count' in r) && !('added_torrent_ids' in r)) return null;
+  const success = Number(r.success_count) || 0;
+  const pending = Number(r.pending_count) || 0;
+  const failure = Number(r.failure_count) || 0;
+  // 只要有一个真的进了队列（或者正在异步拉元数据）就不算失败，部分失败另外提示
+  return { ok: success + pending > 0, success, pending, failure, message: '' };
+}
+
+function parseAddResult(body, status = 200) {
+  const text = String(body ?? '').trim();
+
+  const summary = parseAddSummary(text);
+  if (summary) return summary;
+
+  // 非摘要 body：2xx 空 body 当成功（个别版本的服务端会吃掉 "Ok."），
+  // 4xx/5xx 和旧版的 "Fails." 都是失败
+  if (status < 400 && !/^fail/i.test(text)) {
+    return { ok: true, success: 1, pending: 0, failure: 0, message: '' };
+  }
+
+  let message = '';
+  if (text.startsWith('{')) {
+    // 本服务反代 / 上游返回的错误 JSON：{error, message}
+    try {
+      const r = JSON.parse(text);
+      message = String(r.message || r.error || '');
+    } catch { /* 忽略 */ }
+  } else if (!/^(ok|fails?|conflict|unsupported media type)\.?$/i.test(text)) {
+    // "Fails." / "Conflict" 这种 HTTP 语气词没有信息量，留给调用方用默认文案；
+    // 415 之类 qB 会附一句人话（可能是它自己的界面语言），原样展示更有用
+    message = text;
+  }
+  return { ok: false, success: 0, pending: 0, failure: 1, message };
+}
+
+/** 提交 /torrents/add：api() 对 409/415 会抛异常，这里把正常返回和错误 body 一起解析 */
+async function addTorrents(fd) {
+  try {
+    return parseAddResult(await api('/torrents/add', { method: 'POST', body: fd }), 200);
+  } catch (err) {
+    // 401 / 网络层错误（没有 status）原样抛给调用方，别当成「有 body 的响应」去解析
+    if (err.unauthorized || !err.status) throw err;
+    return parseAddResult(err.body ?? err.message, err.status);
+  }
+}
 
 /* 兼容 5.x 的 stop/start 与旧版 pause/resume */
 let useStopStart = true;
@@ -4323,7 +4389,11 @@ $('#addSubmit').addEventListener('click', async () => {
   if (cat) fd.append('category', cat);
   const tags = $('#addTags').value.trim();
   if (tags) fd.append('tags', tags);
-  fd.append('paused', $('#addPaused').checked ? 'true' : 'false');
+  // 「添加后暂停」：qBittorrent 4.x 的参数名是 paused，5.x（WebAPI 2.11+）改名 stopped。
+  // 两个都发，旧版忽略不认识的 stopped，新版忽略 paused。
+  const addStopped = $('#addPaused').checked ? 'true' : 'false';
+  fd.append('paused', addStopped);
+  fd.append('stopped', addStopped);
   fd.append('sequentialDownload', $('#addSeq').checked ? 'true' : 'false');
 
   btn.disabled = true;
@@ -4332,15 +4402,20 @@ $('#addSubmit').addEventListener('click', async () => {
   // 种子名先留一份：添加成功后列表里才有真名，这里先用它给类型兜底
   const hintName = addMode === 'link' ? (urls.split('\n')[0] || '').trim() : (addFiles[0]?.name || '');
   try {
-    const res = await api('/torrents/add', { method: 'POST', body: fd });
-    if (/fail/i.test(res)) throw new Error(tr('qBittorrent 拒绝了该种子'));
+    const add = await addTorrents(fd);
+    if (!add.ok) throw new Error(add.message || tr('qBittorrent 拒绝了该种子'));
     closeModal('addModal');
     if (path) rememberPath(path);
     $('#addUrls').value = '';
     $('#addTags').value = '';
     addFiles = [];
     renderDropText(addFiles);
-    toast(tr('已添加到下载队列'), 'ok');
+    // 多链接 / 多文件时 qBittorrent 可能只收下一部分：进去的照常处理，被拒的说清个数
+    if (add.failure > 0) {
+      toast(tr('已添加 {n} 个，{f} 个被拒绝', { n: add.success + add.pending, f: add.failure }), 'err');
+    } else {
+      toast(tr('已添加到下载队列'), 'ok');
+    }
     refreshNow();
     // 新种子一出现就把类型写进缓存（后台跑，不挡界面）；带封面时顺便等它拿到新 hash
     const wantTvdb = addCoverFile ? null : addTvdb; // 手动选的图优先于刮削
@@ -4397,7 +4472,8 @@ $('#addSubmit').addEventListener('click', async () => {
       pending.catch(() => {});
     }
   } catch (err) {
-    toast(err.message || tr('添加失败'), 'err');
+    // 401 时 api() 已经弹了登录框，别再补一句 "unauthorized"
+    if (!err.unauthorized) toast(err.message || tr('添加失败'), 'err');
   } finally {
     btn.disabled = false;
     btn.textContent = tr('开始下载');
@@ -5039,7 +5115,9 @@ async function doLogin(username, password, silent) {
       body: new URLSearchParams({ username, password }),
     });
     const text = (await res.text()).trim();
-    if (/ok/i.test(text)) {
+    // qBittorrent 5.2（WebAPI 2.14+）登录成功返回 204 空 body；旧版是 200 + "Ok."。
+    // 密码错误旧版给 200 + "Fails."、5.2 给 401，两者都不会被这里当成成功。
+    if (res.ok && (text === '' || /^ok\b/i.test(text))) {
       state.loggedIn = true;
       loginRetried = false;
       $('#loginModal').hidden = true;

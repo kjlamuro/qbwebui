@@ -361,6 +361,7 @@ const EN = {
   '添加中…': 'Adding…',
   '开始下载': 'Start download',
   '已添加到下载队列': 'Added to the download queue',
+  '已添加 {n} 个，{f} 个被拒绝': 'Added {n} · {f} rejected',
   '没找到刚添加的种子，封面未设置': 'Could not find the newly added torrent — cover not set',
   '没找到刚添加的种子，海报未套用': 'Could not find the newly added torrent — poster not applied',
   '已刮削《{name}》的海报': 'Scraped the poster for “{name}”',

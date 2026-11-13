@@ -5,7 +5,9 @@
  *   node tools/mock-qb.mjs 9899
  *   QB_URL=http://127.0.0.1:9899 PORT=7799 node server.mjs
  *
- * 只实现界面会用到的接口，数据全是虚构的，任何写操作都只返回 Ok. 不落盘。
+ * 只实现界面会用到的接口，数据全是虚构的，写操作只改内存不落盘。
+ * 添加种子的响应格式跟随 qBittorrent 5.2.x（WebAPI 2.14+，JSON 摘要 / 202 / 409）；
+ * 设 MOCK_ADD_LEGACY=1 可切回 ≤ 5.1 的纯文本 "Ok." / "Fails."，用来测前端兼容分支。
  */
 
 import http from 'node:http';
@@ -15,6 +17,11 @@ import { mkdirSync, writeFileSync, rmSync, copyFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.argv[2] || 9899);
+
+/* 添加种子：默认按 5.2.x 的 JSON 摘要回；LEGACY 模拟旧版纯文本。
+   ADD_MODE=pending / fail 可强制走到 202 / 409 分支，便于联调前端。 */
+const ADD_LEGACY = process.env.MOCK_ADD_LEGACY === '1';
+const ADD_MODE = process.env.MOCK_ADD_MODE || '';
 
 const GiB = 1024 ** 3;
 const MB = 1024 ** 2;
@@ -492,8 +499,8 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
   const hash = url.searchParams.get('hash');
 
-  if (p === '/api/v2/app/version') return json(res, 'v5.0.3');
-  if (p === '/api/v2/app/webapiVersion') return json(res, '2.11.2');
+  if (p === '/api/v2/app/version') return json(res, 'v5.2.3');
+  if (p === '/api/v2/app/webapiVersion') return json(res, '2.15.1');
   if (p === '/api/v2/app/preferences') {
     return json(res, {
       save_path: '/downloads',
@@ -511,29 +518,31 @@ const server = http.createServer(async (req, res) => {
     const want = hashes.split('|');
     return json(res, torrents.filter((t) => want.includes(t.hash)));
   }
-  // 添加种子：真的往列表里塞一条，才能演示「添加时就把类型写进缓存」这条链路
+  // 添加种子：真的往列表里塞一条，才能演示「添加时就把类型写进缓存」这条链路。
+  // 响应仿 qBittorrent 5.2.x（WebAPI 2.14+）：成功 200 + JSON 摘要；需要异步拉
+  // 元数据（http 链接）时 202；全部失败（种子已在列表里等）时 409 + "Conflict"。
   if (p === '/api/v2/torrents/add' && req.method === 'POST') {
     const buf = await readBody(req);
     const raw = buf.toString('latin1');
+    // 真实 qBittorrent 同时接受 multipart（浏览器 FormData）和 urlencoded，这里都支持
+    const form = String(req.headers['content-type'] || '').includes('application/x-www-form-urlencoded')
+      ? new URLSearchParams(buf.toString('utf8'))
+      : null;
     const field = (name) => {
+      if (form) return form.get(name) || '';
       const m = raw.match(new RegExp(`name="${name}"[\\s\\S]{0,120}?\\r\\n\\r\\n([\\s\\S]*?)\\r\\n--`));
       // multipart 里的中文是 UTF-8 字节，按 latin1 取出后再转回来
       return m ? Buffer.from(m[1].trim(), 'latin1').toString('utf8') : '';
     };
-    const urls = field('urls');
+    const urls = field('urls').split('\n').map((s) => s.trim()).filter(Boolean);
     const file = (raw.match(/filename="([^"]+\.torrent)"/) || [])[1] || '';
     const category = field('category');
     const savepath = field('savepath');
-    let name = '';
-    if (urls) {
-      const dn = /[?&]dn=([^&]+)/.exec(urls);
-      name = dn ? decodeURIComponent(dn[1].replace(/\+/g, ' ')) : urls.split('\n')[0].slice(0, 60);
-    } else if (file) {
-      name = file.replace(/\.torrent$/i, '');
-    }
-    if (name) {
+
+    const addOne = (name, infohash) => {
       const t = {
-        hash: randomBytes(20).toString('hex'),
+        // magnet 的 infohash 就是种子 hash（和真实 qBittorrent 一致），.torrent 文件才随机造
+        hash: infohash || randomBytes(20).toString('hex'),
         name,
         category: category || '',
         tags: field('tags'),
@@ -547,9 +556,53 @@ const server = http.createServer(async (req, res) => {
       t.content_path = `${t.save_path}/${name}`; // 还没落盘：目录不存在，类型只能靠文件清单判定
       torrents.unshift(t);
       console.log(`[mock-qb] 添加种子：${name}${category ? ` (${category})` : ''}`);
+      return t;
+    };
+
+    const nameOf = (src) => {
+      const dn = /[?&]dn=([^&]+)/.exec(src);
+      return dn ? decodeURIComponent(dn[1].replace(/\+/g, ' ')) : src.slice(0, 60);
+    };
+
+    let success = 0;
+    let failure = 0;
+    let pending = 0;
+    const ids = [];
+    for (const src of urls) {
+      // 同一个 infohash 再 add 一次：真实 qBittorrent 计入 failure（全部失败就是 409）
+      const btih = /xt=urn:btih:([0-9a-z]{40})/i.exec(decodeURIComponent(src))?.[1]?.toLowerCase();
+      if (btih && torrents.some((t) => t.hash === btih)) { failure += 1; continue; }
+      if (ADD_MODE === 'fail') { failure += 1; continue; }
+      if (!btih || ADD_MODE === 'pending') {
+        // 非 magnet 的 http(s) 链接：真实 qB 先返回 202，后台把 .torrent 拉回来再入库
+        pending += 1;
+        setTimeout(() => addOne(nameOf(src), btih), 600);
+        continue;
+      }
+      ids.push(addOne(nameOf(src), btih).hash);
+      success += 1;
     }
-    res.writeHead(200, { 'content-type': 'text/plain' });
-    return res.end('Ok.');
+    if (file) {
+      if (ADD_MODE === 'fail') failure += 1;
+      else {
+        ids.push(addOne(file.replace(/\.torrent$/i, '')).hash);
+        success += 1;
+      }
+    }
+
+    if (ADD_LEGACY) {
+      // ≤ 5.1：成功失败都是 200，body 为 "Ok." / "Fails."
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      return res.end(success + pending > 0 ? 'Ok.' : 'Fails.');
+    }
+    if (success + pending > 0) {
+      res.writeHead(pending > 0 ? 202 : 200, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({
+        success_count: success, failure_count: failure, pending_count: pending, added_torrent_ids: ids,
+      }));
+    }
+    res.writeHead(409, { 'content-type': 'text/plain' });
+    return res.end('Conflict');
   }
 
   if (p === '/api/v2/torrents/categories') return json(res, categories);
@@ -567,8 +620,16 @@ const server = http.createServer(async (req, res) => {
     return json(res, { rid: Date.now() % 100000, full_update: true, torrents: {}, server_state: serverState() });
   }
   if (p === '/api/v2/auth/login') {
-    res.writeHead(200, { 'content-type': 'text/plain', 'set-cookie': 'SID=mock; path=/' });
-    return res.end('Ok.');
+    // 注意：真实 qB 5.2 的会话 cookie 名是 QBT_SID_<WebUI端口>（5.2.0 的「Append port
+    // to session cookie name」）。这里仍用旧名 SID，因为 server.mjs 的代理解析尚未适配，
+    // 属于已知偏差，别把它当成规范抄走。
+    if (ADD_LEGACY) {
+      res.writeHead(200, { 'content-type': 'text/plain', 'set-cookie': 'SID=mock; path=/' });
+      return res.end('Ok.');
+    }
+    // 5.2.x：登录成功返回 204 空 body（旧版是 200 + "Ok."）
+    res.writeHead(204, { 'set-cookie': 'SID=mock; path=/' });
+    return res.end();
   }
   if (p.startsWith('/api/v2/')) {
     // 所有写操作都假装成功
