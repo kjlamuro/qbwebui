@@ -538,6 +538,8 @@ const server = http.createServer(async (req, res) => {
     const file = (raw.match(/filename="([^"]+\.torrent)"/) || [])[1] || '';
     const category = field('category');
     const savepath = field('savepath');
+    // 「添加后暂停」：4.x 是 paused，5.x 改名 stopped，和 server.mjs / 前端一样两个都认
+    const paused = /^(true|1)$/i.test(field('paused') || field('stopped'));
 
     const addOne = (name, infohash) => {
       const t = {
@@ -548,14 +550,15 @@ const server = http.createServer(async (req, res) => {
         tags: field('tags'),
         size: 4 * GiB, progress: 0, dlspeed: 0, upspeed: 0,
         num_seeds: 0, num_complete: 0, num_leechs: 0, num_incomplete: 0,
-        state: 'downloading', eta: 3600, added_on: Math.floor(Date.now() / 1000),
+        // 演示「预约下载」需要一个真的暂停态：到点后页面上能看到它变成下载中
+        state: paused ? 'stoppedDL' : 'downloading', eta: 3600, added_on: Math.floor(Date.now() / 1000),
         completion_on: -1, time_active: 0, seeding_time: 0, downloaded: 0, uploaded: 0,
         save_path: savepath || '/downloads',
       };
       normalize(t);
       t.content_path = `${t.save_path}/${name}`; // 还没落盘：目录不存在，类型只能靠文件清单判定
       torrents.unshift(t);
-      console.log(`[mock-qb] 添加种子：${name}${category ? ` (${category})` : ''}`);
+      console.log(`[mock-qb] 添加种子：${name}${category ? ` (${category})` : ''}${paused ? '（暂停）' : ''}`);
       return t;
     };
 
@@ -618,6 +621,30 @@ const server = http.createServer(async (req, res) => {
   if (p === '/api/v2/sync/maindata') {
     // 真实 qBittorrent 这里是增量；mock 每次全量返回，前端会合并
     return json(res, { rid: Date.now() % 100000, full_update: true, torrents: {}, server_state: serverState() });
+  }
+  // 开始 / 暂停：4.x 用 resume/pause，5.x 用 start/stop。演示里真的改内存状态，
+  // 「预约下载」到点后列表才能从「预约」变成「下载中」。
+  if (req.method === 'POST' && /^\/api\/v2\/torrents\/(start|stop|resume|pause)$/.test(p)) {
+    const body = new URLSearchParams((await readBody(req)).toString('utf8'));
+    const want = body.get('hashes') || '';
+    const list = want ? torrents.filter((t) => want.split('|').includes(t.hash)) : torrents;
+    const start = /\/(start|resume)$/.test(p);
+    const done = (t) => t.progress >= 0.9999;
+    for (const t of list) {
+      if (start) {
+        t.state = done(t) ? 'uploading' : 'downloading';
+        t.dlspeed = done(t) ? 0 : 3.2 * MB;
+        t.upspeed = done(t) ? 0.5 * MB : 0;
+        t.eta = done(t) ? 8640000 : 3600;
+      } else {
+        t.state = done(t) ? 'stoppedUP' : 'stoppedDL';
+        t.dlspeed = 0;
+        t.upspeed = 0;
+      }
+    }
+    console.log(`[mock-qb] ${start ? '开始' : '暂停'}：${list.length} 个种子`);
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    return res.end('Ok.');
   }
   if (p === '/api/v2/auth/login') {
     // 注意：真实 qB 5.2 的会话 cookie 名是 QBT_SID_<WebUI端口>（5.2.0 的「Append port

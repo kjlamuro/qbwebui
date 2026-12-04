@@ -34,7 +34,8 @@
     "i18n": "node tools/i18n-check.mjs",
     "push-check": "node tools/push-check.mjs",
     "static-check": "node tools/static-check.mjs",
-    "check": "node --check server.mjs && node --check lib/covers.mjs && node --check lib/tvdb.mjs && node --check lib/speedlog.mjs && node --check lib/webpush.mjs && node --check lib/notify.mjs && node --check public/i18n.js && node --check public/app.js && node --check public/sw.js && node --check tools/mock-qb.mjs && node --check tools/demo.mjs && node --check tools/shots.mjs && node --check tools/icons.mjs && node --check tools/push-check.mjs && node --check tools/static-check.mjs && node tools/i18n-check.mjs && node tools/push-check.mjs && node tools/static-check.mjs"
+    "check": "node --check server.mjs && node --check lib/covers.mjs && node --check lib/tvdb.mjs && node --check lib/speedlog.mjs && node --check lib/webpush.mjs && node --check lib/schedule.mjs && node --check lib/notify.mjs && node --check public/i18n.js && node --check public/app.js && node --check public/sw.js && node --check tools/mock-qb.mjs && node --check tools/demo.mjs && node --check tools/shots.mjs && node --check tools/icons.mjs && node --check tools/push-check.mjs && node --check tools/static-check.mjs && node --check tools/schedule-check.mjs && node tools/i18n-check.mjs && node tools/push-check.mjs && node tools/static-check.mjs && node tools/schedule-check.mjs",
+    "schedule-check": "node tools/schedule-check.mjs"
   },
   "engines": {
     "node": ">=18"

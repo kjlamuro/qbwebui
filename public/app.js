@@ -6,7 +6,7 @@
 // 注意：翻译函数故意导入成 tr，不是 t —— 代码里 t 是「种子对象」的惯用局部变量名
 // （createRow(t) / updateRow(el, t) / renderDetail 里的 const t = state.map.get(hash)），
 // 若叫 t 会被这些局部变量遮蔽，点到详情面板就 TypeError: t is not a function。
-import { t as tr, getLang, setLang, onLangChange, localeTag, applyDom, bootI18n } from './i18n.js?v=20261114stop';
+import { t as tr, getLang, setLang, onLangChange, localeTag, applyDom, bootI18n } from './i18n.js?v=20261204sched';
 
 /* 先把静态文案铺成目标语言，再往下跑业务逻辑 —— head 里的内联脚本已经把 body 藏住了，
    这一步在同一次任务里完成，所以不会看到中文闪一下再变英文。 */
@@ -57,6 +57,9 @@ const state = {
   prefs: null,
   loggedIn: false,
   pending: new Map(), // 乐观状态覆盖，避免轮询回弹造成的闪烁
+  /* 预约下载：hash -> { startAt, name }，内容以服务端 data/schedule.json 为准，这里只是镜像 */
+  schedules: new Map(),
+  schedulesAt: 0,
   /* 封面：自定义图 > 目录自动图 > 类型图标 */
   coverOn: localStorage.getItem('qb.thumbs') !== '0',
   coverV: new Map(),    // hash -> 版本号，用于刷新图片缓存
@@ -166,6 +169,8 @@ const statusOf = (x) => {
   return { key: s.key, label: tr(s.label) };
 };
 const isPaused = (t) => /paused|stopped/i.test(t.state);
+/** 明确处于运行态（下载 / 做种 / 排队 / 强制 / metaDL / stalled），和 lib/schedule.mjs 的口径一致 */
+const isRunningState = (t) => /^(downloading|uploading|queued|forced|stalled|metaDL)/i.test(t.state || '');
 const isComplete = (t) => t.progress >= 0.9999;
 
 const FILTERS = [
@@ -291,6 +296,8 @@ async function addTorrents(fd) {
 /* 兼容 5.x 的 stop/start 与旧版 pause/resume */
 let useStopStart = true;
 async function setPaused(hashes, paused) {
+  // 手动「继续 / 立即开始」等于放弃预约：先撤销，免得到点服务端又去 start 一次
+  if (!paused) await cancelSchedules(hashes);
   const primary = paused ? 'stop' : 'start';
   let res;
   try {
@@ -314,6 +321,144 @@ async function setPaused(hashes, paused) {
   renderRows();
   if (state.detailHash) renderDetail();
   return res;
+}
+
+/* ══════════ 预约下载 ══════════ */
+/*
+ * 真正的定时器在服务端（lib/schedule.mjs）：种子先以暂停状态加入 qBittorrent，
+ * 落一条「hash + 开始时间」到 data/schedule.json，到点由服务端调 /torrents/start。
+ * 前端只做三件事：添加时把整个 multipart 交给 /__schedule/add（服务端一次完成
+ * 转发 + 认领 hash + 登记，页面中途关掉也不会漏）、列表/详情展示预约时间、
+ * 手动开始或删除时撤销预约。
+ */
+const SCHEDULE_REFRESH_MS = 15000;
+
+/** 预约时间的人类可读形式：今天 20:00 / 明天 08:30 / 12-06 20:00 */
+function fmtSchedule(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (x) => String(x).padStart(2, '0');
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  const now = new Date();
+  const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const days = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() - day0) / 86400000);
+  if (days === 0) return tr('今天 {time}', { time: hm });
+  if (days === 1) return tr('明天 {time}', { time: hm });
+  const ymd = d.getFullYear() === now.getFullYear()
+    ? `${p(d.getMonth() + 1)}-${p(d.getDate())}`
+    : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return `${ymd} ${hm}`;
+}
+
+const scheduleSig = (map) => [...map.values()].map((x) => `${x.hash}:${x.startAt}`).sort().join('|');
+
+/** 拉一次预约表（默认 15 秒内不重复拉）。返回 true 表示内容变了，调用方要重画列表 */
+async function loadSchedules(force = false) {
+  if (!force && Date.now() - state.schedulesAt < SCHEDULE_REFRESH_MS) return false;
+  state.schedulesAt = Date.now();
+  const prev = scheduleSig(state.schedules);
+  try {
+    const data = await localJson('/__schedule');
+    const items = Array.isArray(data.items) ? data.items : [];
+    state.schedules = new Map(items.filter((x) => x && x.hash).map((x) => [x.hash, x]));
+    return scheduleSig(state.schedules) !== prev;
+  } catch {
+    return false; // 服务端重新启动中 / 断网：保留上一次的结果
+  }
+}
+
+/** 本服务自己的写接口（/__schedule*），不走 qBittorrent 代理 */
+async function postSchedule(path, body) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    credentials: 'same-origin',
+  });
+  if (res.status === 401) {
+    onUnauthorized();
+    const err = new Error('unauthorized');
+    err.unauthorized = true;
+    throw err;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) throw new Error(data.message || tr('预约登记失败'));
+  return data;
+}
+
+/** 登记（或覆盖）预约；items = [{ hash, startAt, name? }] */
+async function registerSchedules(items) {
+  const data = await postSchedule('/__schedule', { items });
+  const list = Array.isArray(data.items) ? data.items : [];
+  state.schedules = new Map(list.map((x) => [x.hash, x]));
+  state.schedulesAt = Date.now();
+  return data.count || items.length;
+}
+
+/** 撤销预约。返回真撤掉的条数；失败也不抛，不能因为预约问题打断「继续下载 / 删除」 */
+async function cancelSchedules(hashes) {
+  const list = (Array.isArray(hashes) ? hashes : [hashes]).filter(Boolean);
+  if (!list.length) return 0;
+  // 不能因为本地镜像里没有就跳过：镜像可能是刚打开的页面 / 别的设备登记的 / 上一轮刷新失败，
+  // 而「继续下载 / 删除」必须把服务端那条预约一起撤掉。这个请求很轻，索性每次都发。
+  try {
+    const data = await postSchedule('/__schedule/cancel', { hashes: list });
+    if (Array.isArray(data.items)) state.schedules = new Map(data.items.map((x) => [x.hash, x]));
+    else list.forEach((h) => state.schedules.delete(h));
+    state.schedulesAt = Date.now();
+    return data.removed || 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** 预约模式的添加：multipart 原样交给服务端，由它转发给 qBittorrent 并当场登记预约 */
+async function addScheduledTorrents(fd, startAt) {
+  const res = await fetch(`/__schedule/add?startAt=${encodeURIComponent(startAt)}`, {
+    method: 'POST',
+    body: fd,
+    credentials: 'same-origin',
+  });
+  if (res.status === 401) {
+    onUnauthorized();
+    const err = new Error('unauthorized');
+    err.unauthorized = true;
+    throw err;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.message === 'invalid-start-at' ? tr('开始时间无效，请检查设备时间是否准确') : (data.message || tr('添加失败')));
+  }
+  return data;
+}
+
+/** 服务端没能在添加响应里认出新增 hash（旧版 qB / 异步拉元数据超时）时，在后台补登记 */
+function registerSchedulesLater(before, startAt) {
+  waitNewHashes(before, 15000).then(async (fresh) => {
+    if (!fresh.length) {
+      toast(tr('种子已添加，但预约登记失败，请在列表中手动开始下载'), 'err');
+      return;
+    }
+    // 排除「明确在跑」的新种子（多半是同一时间别的标签页普通添加的），其余（暂停 /
+    // 校验中 / 还没进列表）都算本次预约——只挑暂停会把 checkingResumeData 这类过渡态漏掉，
+    // 它们之后永远等不到补登记。一个可用的都没有时才退回全部，兜住上游忽略 paused 的版本。
+    const usable = fresh.filter((h) => {
+      const t = state.map.get(h);
+      return !t || !isRunningState(t);
+    });
+    const picked = usable.length ? usable : fresh;
+    try {
+      const items = picked.map((hash) => ({ hash, startAt, name: state.map.get(hash)?.name || '' }));
+      const n = await registerSchedules(items);
+      if (n) {
+        toast(tr('已预约 {n} 个种子，将于 {time} 自动开始', { n, time: fmtSchedule(startAt) }), 'ok');
+        renderRows();
+      }
+    } catch (err) {
+      if (!err.unauthorized) toast(err.message || tr('预约登记失败'), 'err');
+    }
+  });
 }
 
 /* ══════════ 渲染：列表 ══════════ */
@@ -630,7 +775,9 @@ function updateRow(el, t) {
     }
   }
 
-  const catKey = `${t.category}|${t.tags}`;
+  const sched = state.schedules.get(t.hash);
+  const schedTime = sched ? fmtSchedule(sched.startAt) : '';
+  const catKey = `${t.category}|${t.tags}|${schedTime}`;
   if (v.cat !== catKey) {
     r.sub.innerHTML = '';
     if (t.category) {
@@ -645,6 +792,14 @@ function updateRow(el, t) {
       s.textContent = tag;
       r.sub.append(s);
     });
+    if (sched) {
+      const b = document.createElement('span');
+      b.className = 'badge-sched';
+      b.title = tr('预约 {time}', { time: schedTime });
+      b.innerHTML = '<svg><use href="#i-clock"/></svg>';
+      b.append(document.createTextNode(schedTime));
+      r.sub.append(b);
+    }
     v.cat = catKey;
   }
 
@@ -659,10 +814,15 @@ function updateRow(el, t) {
   const etaTxt = isComplete(t) ? '—' : fmtEta(t.eta);
   if (v.eta !== etaTxt) { r.eta.textContent = etaTxt; v.eta = etaTxt; }
 
-  if (v.state !== t.state) {
-    r.pill.className = `pill ${st.key}`;
-    r.pillText.textContent = st.label;
-    v.state = t.state;
+  // 预约中的种子实际处于暂停态：状态列直接写「预约」，具体时间在副标题的徽标里
+  const schedPill = Boolean(sched) && isPaused(t);
+  const pillKey = schedPill ? 'queue' : st.key;
+  const pillLabel = schedPill ? tr('预约') : st.label;
+  if (v.state !== pillKey || v.stateLabel !== pillLabel) {
+    r.pill.className = `pill ${pillKey}`;
+    r.pillText.textContent = pillLabel;
+    v.state = pillKey;
+    v.stateLabel = pillLabel;
   }
 
   const barCls = `pbar ${st.key === 'dl' ? 'dl' : st.key === 'seed' ? 'seed' : st.key === 'pause' ? 'pause' : st.key === 'err' ? 'err' : isComplete(t) ? 'done' : ''}`;
@@ -1295,6 +1455,16 @@ async function tick() {
       changed = true; // 乐观更新的状态要落到 DOM 上
     }
     if (state.firstLoad) changed = true;
+    // 预约表在服务端，别的设备 / 到点自动开始都会让它变化，这里顺带同步一次（内部限频）
+    if (await loadSchedules()) changed = true;
+    /* 本地先做一次「已经不用再预约」的清理：种子已经跑起来（到点开始 / 手动继续）时，
+       不必等下一轮 15 秒的预约表刷新，徽标立刻消失，避免列表里挂着过期的时间。 */
+    for (const h of state.schedules.keys()) {
+      const t = state.map.get(h);
+      // 只有「确实跑起来了」才清；error / checking 之类的状态仍可能有预约（服务端会按 7 天规则处理），
+      // 这里清掉会和 15 秒一次的预约表刷新打架，徽标一闪一闪
+      if (t && isRunningState(t)) { state.schedules.delete(h); changed = true; }
+    }
     state.firstLoad = false;
     try {
       if (changed) renderRows();
@@ -1393,6 +1563,7 @@ $('#bulkbar').addEventListener('click', async (e) => {
       });
       if (!r) return;
       await torrentsAction('delete', hashes, { deleteFiles: r === 'extra' ? 'true' : 'false' });
+      await cancelSchedules(hashes);
       hashes.forEach((h) => { state.selected.delete(h); });
       toast(tr('已删除 {n} 项', { n: hashes.length }), 'ok');
     } else if (action === 'clear') {
@@ -2114,11 +2285,34 @@ async function refreshDetailProps() {
   }
 }
 
+/** 详情页标题下的徽标：qB 状态 + 预约 + 分类 */
+function detailBadgeHtml(t) {
+  const st = statusOf(t);
+  const sched = state.schedules.get(t.hash);
+  const schedPill = sched && isPaused(t) ? `<span class="pill queue"><i></i>${esc(tr('预约'))}</span>` : '';
+  return `<span class="pill ${st.key}"><i></i>${esc(st.label)}</span>${schedPill}${
+    t.category ? `<span class="badge-cat">${esc(t.category)}</span>` : ''
+  }`;
+}
+
+let detailBadgeKey = '';
+
+/** 详情徽标按「状态 + 预约时间 + 分类 + 语言」做键，没变就不重写 DOM */
+function paintDetailBadge(t) {
+  const sched = state.schedules.get(t.hash);
+  const key = `${t.state}|${t.category || ''}|${sched ? sched.startAt : 0}|${getLang()}`;
+  if (key === detailBadgeKey) return;
+  detailBadgeKey = key;
+  $('#detailBadge').innerHTML = detailBadgeHtml(t);
+}
+
 function refreshDetailShell() {
   const t = state.map.get(state.detailHash);
   if (!t) return;
   const el = $('#detailBody');
   if (!el) return;
+  // 状态 / 预约徽标变化（到点自动开始、别的设备改了预约）要能反映出来
+  paintDetailBadge(t);
   // 只更新速度/进度文字，避免整块重绘打断滚动
   const hero = el.querySelector('.d-hero');
   if (hero) {
@@ -2143,11 +2337,11 @@ function renderDetail() {
   const t = state.map.get(hash);
   if (!t) return;
   const st = statusOf(t);
+  const sched = state.schedules.get(hash);
 
   $('#detailName').textContent = t.name;
-  $('#detailBadge').innerHTML = `<span class="pill ${st.key}"><i></i>${st.label}</span>${
-    t.category ? `<span class="badge-cat">${esc(t.category)}</span>` : ''
-  }`;
+  detailBadgeKey = '';
+  paintDetailBadge(t);
 
   const data = state.detailData;
   const body = $('#detailBody');
@@ -2223,6 +2417,7 @@ function renderDetail() {
           <div class="kv"><span>${esc(tr('做种 / 用户'))}</span><b>${t.num_seeds} / ${t.num_leechs}</b></div>
           <div class="kv"><span>${esc(tr('已连接'))}</span><b>${props ? esc(tr('{s} 做种 · {p} 下载', { s: props.seeds, p: props.peers })) : '—'}</b></div>
           <div class="kv"><span>${esc(tr('添加时间'))}</span><b>${fmtDate(t.added_on)}</b></div>
+          ${sched ? `<div class="kv"><span>${esc(tr('预约开始'))}</span><b class="v-sched">${esc(fmtSchedule(sched.startAt))}</b></div>` : ''}
           <div class="kv"><span>${esc(tr('完成时间'))}</span><b>${isComplete(t) ? fmtDate(t.completion_on) : '—'}</b></div>
           <div class="kv"><span>${esc(tr('活跃时间'))}</span><b>${fmtDuration(t.time_active)}</b></div>
           <div class="kv"><span>${esc(tr('做种时间'))}</span><b>${fmtDuration(t.seeding_time)}</b></div>
@@ -2337,6 +2532,7 @@ $('#detailFoot').addEventListener('click', async (e) => {
       });
       if (!r) return;
       await torrentsAction('delete', [t.hash], { deleteFiles: r === 'extra' ? 'true' : 'false' });
+      await cancelSchedules([t.hash]);
       closeDetail();
       toast(tr('已删除'), 'ok');
       refreshNow();
@@ -2361,8 +2557,10 @@ function openTorrentMenu(hash) {
   const t = state.map.get(hash);
   if (!t) return;
   const paused = isPaused(t);
+  const sched = state.schedules.get(hash);
   openSheet(`
-    <button class="action-item" data-menu="toggle"><svg><use href="#${paused ? 'i-play' : 'i-pause'}"/></svg>${esc(paused ? tr('继续下载') : tr('暂停'))}</button>
+    <button class="action-item" data-menu="toggle"><svg><use href="#${paused ? 'i-play' : 'i-pause'}"/></svg>${esc(paused ? (sched ? tr('立即开始') : tr('继续下载')) : tr('暂停'))}</button>
+    ${sched ? `<button class="action-item" data-menu="unschedule"><svg><use href="#i-clock"/></svg>${esc(tr('取消预约'))}<small>${esc(tr('预约 {time}', { time: fmtSchedule(sched.startAt) }))}</small></button>` : ''}
     <button class="action-item" data-menu="force"><svg><use href="#i-activity"/></svg>${esc(t.force_start ? tr('取消强制开始') : tr('强制开始'))}</button>
     <button class="action-item" data-menu="seq"><svg><use href="#i-list"/></svg>${esc(t.seq_dl ? tr('关闭顺序下载') : tr('顺序下载'))}</button>
     <button class="action-item" data-menu="cat"><svg><use href="#i-folder"/></svg>${esc(tr('设置分类'))}<small>${esc(t.category || tr('未分类'))}</small></button>
@@ -2384,6 +2582,15 @@ $('#actionList').addEventListener('click', async (e) => {
 
   if (act === 'cat') { openCategorySheet(hash); return; }
   if (act === 'cover') { closeModal('actionModal'); openCoverModal(hash); return; }
+  if (act === 'unschedule') {
+    closeModal('actionModal');
+    try {
+      const n = await cancelSchedules([hash]);
+      toast(n ? tr('已取消预约') : tr('该种子没有预约'), n ? 'ok' : '');
+      renderRows();
+    } catch (err) { toast(err.message, 'err'); }
+    return;
+  }
 
   closeModal('actionModal');
   try {
@@ -2398,6 +2605,7 @@ $('#actionList').addEventListener('click', async (e) => {
       });
       if (!r) return;
       await torrentsAction('delete', [hash], { deleteFiles: r === 'extra' ? 'true' : 'false' });
+      await cancelSchedules([hash]);
       if (state.detailHash === hash) closeDetail();
       toast(tr('已删除'), 'ok');
     }
@@ -3683,6 +3891,7 @@ window.visualViewport?.addEventListener('scroll', () => { if (pathMenuState.open
 async function openAddModal() {
   fillCategorySelect();
   resetAddCover();
+  resetAddSchedule();
   addKwAuto = '';
   addKwDirty = false;
   $('#addKw').value = '';
@@ -3693,6 +3902,91 @@ async function openAddModal() {
   if (!$('#addPath').value) $('#addPath').value = (await loadPrefs()).save_path || '';
   updatePathHint();
 }
+
+/* ── 预约下载：添加框里的时间选择 ─────────────────────── */
+/* <input type="datetime-local"> 的 value 是「本地时间」字符串（不带时区），
+   这里手工拼，别用 toISOString —— 那是 UTC，东八区会差 8 小时。 */
+function toLocalInput(d) {
+  const p = (x) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** 默认时间：下一个整点（离现在不到 5 分钟就再往后一小时） */
+function defaultStartValue() {
+  const t = new Date(Date.now() + 60 * 60 * 1000);
+  t.setSeconds(0, 0);
+  t.setMinutes(0);
+  if (t.getTime() - Date.now() < 5 * 60 * 1000) t.setHours(t.getHours() + 1);
+  return toLocalInput(t);
+}
+
+/** 读时间输入框 → 毫秒时间戳；非法 / 空返回 0 */
+function readScheduleInput() {
+  const v = $('#addStartAt')?.value || '';
+  if (!v) return 0;
+  const ms = new Date(v).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function resetAddSchedule() {
+  const box = $('#addSchedule');
+  if (!box) return;
+  box.checked = false;
+  const paused = $('#addPaused');
+  // 「添加后暂停」是用户自己的选择，跨次打开要保留；预约模式只是临时把它锁成勾上
+  const manual = paused._schedWas !== undefined ? paused._schedWas : paused.checked;
+  paused.disabled = false;
+  paused.checked = manual;
+  paused.title = '';
+  delete paused._schedWas;
+  $('#addStartAt').value = '';
+  syncAddScheduleUI();
+}
+
+/** 勾选「预约开始时间」后的联动：显示时间输入、锁住「添加后暂停」、改主按钮文案 */
+function syncAddScheduleUI() {
+  const panel = $('#addSchedPanel');
+  if (!panel) return; // 新旧 index.html / app.js 混用的那一小段窗口（?v= 已经错开，这里只做兜底）
+  const on = Boolean($('#addSchedule')?.checked);
+  panel.hidden = !on;
+  const paused = $('#addPaused');
+  if (on) {
+    if (paused._schedWas === undefined) paused._schedWas = paused.checked;
+    paused.checked = true;
+    paused.disabled = true;
+    paused.title = tr('预约模式下种子会先以暂停状态加入');
+  } else {
+    paused.disabled = false;
+    paused.title = '';
+    if (paused._schedWas !== undefined) {
+      paused.checked = paused._schedWas;
+      delete paused._schedWas;
+    }
+  }
+  const input = $('#addStartAt');
+  input.min = toLocalInput(new Date(Date.now() + 60 * 1000));
+  if (on && !input.value) input.value = defaultStartValue();
+  const hint = $('#addSchedHint');
+  if (hint) hint.textContent = on ? fmtSchedule(readScheduleInput()) : '';
+  const btn = $('#addSubmit');
+  if (btn && !btn.disabled) btn.textContent = on ? tr('预约下载') : tr('开始下载');
+}
+
+$('#addSchedule')?.addEventListener('change', () => {
+  syncAddScheduleUI();
+  // 时间选择区在弹窗底部，勾上后滚过去，别让用户自己在长表单里找
+  if ($('#addSchedule').checked) {
+    setTimeout(() => $('#addSchedPanel')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }), 80);
+  }
+});
+$('#addStartAt')?.addEventListener('input', () => {
+  const hint = $('#addSchedHint');
+  if (hint) hint.textContent = fmtSchedule(readScheduleInput());
+});
+$('#addStartAt')?.addEventListener('change', () => {
+  const hint = $('#addSchedHint');
+  if (hint) hint.textContent = fmtSchedule(readScheduleInput());
+});
 
 /** 切到某一页：段控高亮 + 面板显隐，都走这里，避免两边状态不一致 */
 function applyAddMode(mode) {
@@ -4399,9 +4693,17 @@ $('#addSubmit').addEventListener('click', async () => {
   const btn = $('#addSubmit');
   const fd = new FormData();
   const urls = $('#addUrls').value.trim();
+  const schedMode = Boolean($('#addSchedule').checked);
+  const startAt = schedMode ? readScheduleInput() : 0;
 
   if (addMode === 'link' && !urls) { toast(tr('请粘贴 magnet 或链接'), 'err'); return; }
   if (addMode === 'file' && !addFiles.length) { toast(tr('请选择 .torrent 文件'), 'err'); return; }
+  if (schedMode) {
+    const t = Date.now();
+    if (!startAt) { toast(tr('请选择开始下载时间'), 'err'); return; }
+    if (startAt < t + 30_000) { toast(tr('开始时间需要晚于当前时间'), 'err'); return; }
+    if (startAt > t + 30 * 86400_000) { toast(tr('最多只能预约到 30 天后'), 'err'); return; }
+  }
 
   if (addMode === 'link') fd.append('urls', urls);
   else addFiles.forEach((f) => fd.append('torrents', f, f.name));
@@ -4414,7 +4716,8 @@ $('#addSubmit').addEventListener('click', async () => {
   if (tags) fd.append('tags', tags);
   // 「添加后暂停」：qBittorrent 4.x 的参数名是 paused，5.x（WebAPI 2.11+）改名 stopped。
   // 两个都发，旧版忽略不认识的 stopped，新版忽略 paused。
-  const addStopped = $('#addPaused').checked ? 'true' : 'false';
+  // 预约模式必须暂停：种子先进队列，到点由服务端开始（客户端会显式把 paused 锁上）。
+  const addStopped = schedMode || $('#addPaused').checked ? 'true' : 'false';
   fd.append('paused', addStopped);
   fd.append('stopped', addStopped);
   fd.append('sequentialDownload', $('#addSeq').checked ? 'true' : 'false');
@@ -4425,7 +4728,9 @@ $('#addSubmit').addEventListener('click', async () => {
   // 种子名先留一份：添加成功后列表里才有真名，这里先用它给类型兜底
   const hintName = addMode === 'link' ? (urls.split('\n')[0] || '').trim() : (addFiles[0]?.name || '');
   try {
-    const add = await addTorrents(fd);
+    // 预约模式把整个 multipart 交给服务端：转发 + 认领 hash + 落盘预约一次完成，
+    // 就算紧接着关掉页面，种子也不会停在「加了但没人开始」的状态
+    const add = schedMode ? await addScheduledTorrents(fd, startAt) : await addTorrents(fd);
     if (!add.ok) throw new Error(add.message || tr('qBittorrent 拒绝了该种子'));
     closeModal('addModal');
     if (path) rememberPath(path);
@@ -4434,16 +4739,29 @@ $('#addSubmit').addEventListener('click', async () => {
     addFiles = [];
     renderDropText(addFiles);
     // 多链接 / 多文件时 qBittorrent 可能只收下一部分：进去的照常处理，被拒的说清个数
-    if (add.failure > 0) {
+    if (schedMode) {
+      if (add.failure > 0) {
+        toast(tr('已添加 {n} 个，{f} 个被拒绝', { n: add.success + add.pending, f: add.failure }), 'err');
+      } else if (add.scheduled) {
+        toast(tr('已预约 {n} 个种子，将于 {time} 自动开始', { n: add.scheduled, time: fmtSchedule(startAt) }), 'ok');
+      } else {
+        toast(tr('种子已添加，正在登记预约…'));
+      }
+      loadSchedules(true);
+      if (add.unbound > 0) registerSchedulesLater(before, startAt);
+    } else if (add.failure > 0) {
       toast(tr('已添加 {n} 个，{f} 个被拒绝', { n: add.success + add.pending, f: add.failure }), 'err');
     } else {
       toast(tr('已添加到下载队列'), 'ok');
     }
     refreshNow();
+    // 服务端在预约添加时已经认出新增 hash，不必再等列表；普通添加仍走增量对比
+    const freshHashes = Array.isArray(add.hashes) && add.hashes.length ? add.hashes.map(String) : null;
+    const waitFresh = () => (freshHashes ? Promise.resolve(freshHashes) : waitNewHashes(before));
     // 新种子一出现就把类型写进缓存（后台跑，不挡界面）；带封面时顺便等它拿到新 hash
     const wantTvdb = addCoverFile ? null : addTvdb; // 手动选的图优先于刮削
     const pending = (state.coverOn || addCoverFile || wantTvdb)
-      ? waitNewHashes(before).then(async (fresh) => {
+      ? waitFresh().then(async (fresh) => {
         const out = await seedKinds(fresh, { name: hintName, category: cat });
         // 添加框里已经挑好海报了，就别再让「自动刮削」把它覆盖掉
         if (!wantTvdb) autoScrapeNew(fresh);
@@ -4451,7 +4769,7 @@ $('#addSubmit').addEventListener('click', async () => {
       })
       : null;
     if (addCoverFile) {
-      const fresh = pending ? await pending : await waitNewHashes(before);
+      const fresh = pending ? await pending : await waitFresh();
       if (!fresh.length) {
         toast(tr('没找到刚添加的种子，封面未设置'), 'err');
       } else {
@@ -4462,7 +4780,7 @@ $('#addSubmit').addEventListener('click', async () => {
       }
       resetAddCover();
     } else if (wantTvdb) {
-      const fresh = pending ? await pending : await waitNewHashes(before);
+      const fresh = pending ? await pending : await waitFresh();
       if (!fresh.length) {
         toast(tr('没找到刚添加的种子，海报未套用'), 'err');
       } else {
@@ -4499,7 +4817,7 @@ $('#addSubmit').addEventListener('click', async () => {
     if (!err.unauthorized) toast(err.message || tr('添加失败'), 'err');
   } finally {
     btn.disabled = false;
-    btn.textContent = tr('开始下载');
+    btn.textContent = $('#addSchedule')?.checked ? tr('预约下载') : tr('开始下载');
   }
 });
 
@@ -5065,6 +5383,8 @@ function relang() {
   setSideCollapsed(sideCollapsed(), { save: false });
   if (state.detailHash) renderDetail();
   if (!$('#statsModal').hidden) openStats();
+  // 「预约开始时间」的勾选状态会改主按钮文案，语言切换后要重新铺一次
+  if (!$('#addModal').hidden) syncAddScheduleUI();
   const langBtn = $('#langBtn');
   if (langBtn) {
     const label = getLang() === 'zh' ? 'English' : '中文';

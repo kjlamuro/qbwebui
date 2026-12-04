@@ -368,6 +368,28 @@ const EN = {
   '海报套用失败': 'Failed to apply poster',
   '添加失败': 'Failed to add',
 
+  /* ── 预约下载 ── */
+  '预约下载': 'Schedule download',
+  '预约': 'Scheduled',
+  '预约开始': 'Scheduled start',
+  '取消预约': 'Cancel schedule',
+  '立即开始': 'Start now',
+  '已取消预约': 'Schedule cancelled',
+  '该种子没有预约': 'No schedule for this torrent',
+  '预约 {time}': 'Scheduled · {time}',
+  '今天 {time}': 'Today {time}',
+  '明天 {time}': 'Tomorrow {time}',
+  '请选择开始下载时间': 'Pick a start time',
+  '开始时间需要晚于当前时间': 'The start time must be in the future',
+  '最多只能预约到 30 天后': 'Scheduling is limited to 30 days ahead',
+  '已预约 {n} 个种子，将于 {time} 自动开始': '{n} torrent(s) scheduled · starts {time}',
+  '种子已添加，正在登记预约…': 'Torrent added — registering the schedule…',
+  '种子已添加，但预约登记失败，请在列表中手动开始下载':
+    'Torrent added, but the schedule could not be registered — start it manually from the list',
+  '预约登记失败': 'Failed to register the schedule',
+  '开始时间无效，请检查设备时间是否准确': 'Invalid start time — check this device’s clock',
+  '预约模式下种子会先以暂停状态加入': 'Scheduled torrents are added paused',
+
   /* ── 设置 ── */
   '样式 {v} · {mode} · 视口 {inner} · 屏幕 {screen} · 安全区 上{top}/下{bottom}':
     'CSS {v} · {mode} · viewport {inner} · screen {screen} · safe area top {top}/bottom {bottom}',
@@ -510,6 +532,10 @@ const EN = {
   'html.add.scrape': 'Scrape cover',
   'html.add.paused': 'Add paused',
   'html.add.seq': 'Sequential download',
+  'html.add.schedule': 'Schedule start time',
+  'html.add.startAt': 'Start downloading at',
+  'html.add.scheduleHint':
+    'The torrent stays paused until the target time; the server starts it automatically, even if this page is closed.',
   'html.add.submit': 'Start download',
   'html.cover.title': 'Cover & scrape',
   'html.cover.upload': 'Upload',
@@ -692,6 +718,9 @@ const ZH = {
   'html.add.scrape': '刮削封面',
   'html.add.paused': '添加后暂停',
   'html.add.seq': '顺序下载',
+  'html.add.schedule': '预约开始时间',
+  'html.add.startAt': '开始下载时间',
+  'html.add.scheduleHint': '到点前种子保持暂停，服务端在目标时间自动开始下载；关掉页面也不影响。',
   'html.add.submit': '开始下载',
   'html.cover.title': '封面•刮削',
   'html.cover.upload': '上传',

@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { createCovers } from './lib/covers.mjs';
 import { createSpeedLog } from './lib/speedlog.mjs';
 import { createNotify } from './lib/notify.mjs';
+import { createSchedule } from './lib/schedule.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -377,6 +378,70 @@ async function qbFetch(pathname) {
   return r.json();
 }
 
+/**
+ * 服务端写 qBittorrent（开始 / 暂停 / 转发添加）。
+ *
+ * 和 qbFetch 的区别：这里不把 4xx 直接抛掉，由调用方按状态码决定怎么处理；
+ * 401 / 403 时先清掉旧 SID 再试一次（有记住的凭据会自动续会话，浏览器登录后也会恢复）。
+ */
+async function qbRequest(pathname, { method = 'GET', body, contentType, timeout = UPSTREAM_TIMEOUT.api } = {}) {
+  if (!sid) await ensureSid();
+  const send = () => {
+    const headers = { referer: config.target + '/', origin: config.target };
+    if (contentType) headers['content-type'] = contentType;
+    if (sid) headers.cookie = `SID=${sid}`;
+    return fetch(config.target + pathname, {
+      method,
+      headers,
+      body,
+      signal: AbortSignal.timeout(timeout),
+    });
+  };
+  let r = await send();
+  if (r.status === 401 || r.status === 403) {
+    sid = null;
+    await ensureSid();
+    r = await send();
+  }
+  if (r.status === 401 || r.status === 403) {
+    const err = new Error('unauthorized');
+    err.unauthorized = true;
+    throw err;
+  }
+  return r;
+}
+
+/** 服务端自己的 GET，非 2xx 抛错（预约定时器用它查种子状态） */
+async function qbJson(pathname) {
+  const r = await qbRequest(pathname);
+  if (!r.ok) throw new Error(`upstream ${r.status}`);
+  return r.json();
+}
+
+/** 开始 / 暂停：qB 4.x 用 resume/pause，5.x（WebAPI 2.11+）改名 start/stop，不认的那个 404 后换一个再试 */
+async function qbTorrentAction(action, hashes) {
+  const form = {
+    method: 'POST',
+    body: new URLSearchParams({ hashes: hashes.join('|') }).toString(),
+    contentType: 'application/x-www-form-urlencoded',
+  };
+  let r = await qbRequest(`/api/v2/torrents/${action}`, form);
+  const alt = action === 'start' ? 'resume' : action === 'stop' ? 'pause' : '';
+  if (r.status === 404 && alt) r = await qbRequest(`/api/v2/torrents/${alt}`, form);
+  if (!r.ok) throw new Error(`upstream ${r.status}`);
+}
+
+/** 预约模式添加：把浏览器的 multipart 原样转发给 qBittorrent，body 与响应都按文本带回 */
+async function forwardTorrentAdd(rawBody, contentType) {
+  const r = await qbRequest('/api/v2/torrents/add', {
+    method: 'POST',
+    body: rawBody,
+    contentType,
+    timeout: UPSTREAM_TIMEOUT.proxy,
+  });
+  return { status: r.status, text: await r.text() };
+}
+
 const covers = createCovers({ dataDir: DATA_DIR, qbFetch, onLog: (m) => console.warn(`[cover] ${m}`) });
 
 /* 速度采样：即使没人打开页面也一直记，历史和峰值才不会从「打开这一刻」才开始 */
@@ -400,6 +465,17 @@ const notify = createNotify({
     return qbFetch(p);
   },
   onLog: (m) => console.warn(`[push] ${m}`),
+});
+
+/* 预约下载：添加时先以暂停状态入库，到点由服务端开始（存 data/schedule.json，浏览器关掉也生效） */
+const schedule = createSchedule({
+  dataDir: DATA_DIR,
+  readBody,
+  qbFetch: qbJson,
+  qbStart: (hashes) => qbTorrentAction('start', hashes),
+  qbStop: (hashes) => qbTorrentAction('stop', hashes),
+  forwardAdd: forwardTorrentAdd,
+  onLog: (m) => console.warn(`[schedule] ${m}`),
 });
 
 const server = http.createServer(async (req, res) => {
@@ -461,6 +537,12 @@ const server = http.createServer(async (req, res) => {
       if (handled) return;
     }
 
+    // 预约下载：列表 / 登记 / 撤销 / 预约模式添加
+    if (urlPath.startsWith('/__schedule')) {
+      const handled = await schedule.handle(req, res, new URL(urlPath, 'http://localhost'));
+      if (handled) return;
+    }
+
     // 速度历史 / 单种子峰值（只读，给侧边栏、概览和详情页用）
     if (urlPath.startsWith('/__speed')) {
       const u = new URL(urlPath, 'http://localhost');
@@ -482,12 +564,31 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+/** 读完请求体；中途断线（客户端关页面 / 取消上传）要 reject，不能让等待方永远挂着 */
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('close', onClose);
+      if (err) reject(err);
+      else resolve(Buffer.concat(chunks));
+    };
+    const onData = (c) => chunks.push(c);
+    const onEnd = () => finish();
+    const onError = (err) => finish(err);
+    // 正常读完时 'close' 也会来（此时 req.complete 为 true），只有没收全就断开才算异常。
+    // 注意不能在 'aborted' 上等：Node 18 起该事件已废弃，直接听 'close' 更可靠。
+    const onClose = () => { if (!req.complete) finish(new Error('request aborted')); };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('close', onClose);
   });
 }
 
@@ -515,6 +616,7 @@ await loadConfig();
 await covers.ready();
 await speedlog.ready();
 await notify.ready();
+await schedule.ready();
 
 if (process.argv.includes('--check')) {
   // 自检：确认上游可用后退出，供脚本使用
@@ -607,6 +709,7 @@ function startListening() {
     const lan = lanAddresses();
     speedlog.start();
     notify.start();
+    schedule.start();
     console.log('');
     console.log('  qBWebUI 已启动');
     console.log(`  本机   http://127.0.0.1:${config.port}`);

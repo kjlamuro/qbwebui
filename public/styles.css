@@ -865,6 +865,36 @@ input:checked + .checkbox::after { opacity: 1; transform: rotate(-45deg) scale(1
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 预约下载：列表副标题里的开始时间徽标 */
+.badge-sched {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 550;
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
+  white-space: nowrap;
+  flex: none;
+}
+.badge-sched svg { width: 11px; height: 11px; flex: none; }
+
+/* 预约下载：添加框里的时间选择区 */
+.sched-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.sched-panel .field-hint { color: var(--warn); background: color-mix(in srgb, var(--warn) 13%, transparent); }
+.sched-note { margin: 0; }
+/* datetime-local 在 iOS 上需要保留原生外观，否则点不出系统时间选择器 */
+.field input[type="datetime-local"] { -webkit-appearance: auto; appearance: auto; }
 
 .cell.size { font-size: 12.5px; color: var(--text-dim); }
 .cell.dl, .cell.up, .cell.ratio, .cell.eta {
